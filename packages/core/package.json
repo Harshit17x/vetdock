@@ -1,0 +1,22 @@
+{
+  "name": "@vetdock/core",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.26.0",
+    "ignore": "^7.0.3",
+    "tinyglobby": "^0.2.10"
+  }
+}
