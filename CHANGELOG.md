@@ -48,6 +48,8 @@ First public release.
   - Posts or updates one sticky PR summary comment.
   - Exposes `grade`, `score`, and `passed` outputs.
   - Fails the job on your `fail-on` threshold.
+- **Reproducible benchmark:** `node scripts/benchmark.mjs` reports bundle size and median scan time on your machine.
+- **Real-world tuning:** rules were dogfooded on 31 public MCP servers, starters, and AI-built apps, and every false positive found was fixed with a regression test.
 
 [Unreleased]: https://github.com/Harshit17x/vetdock/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/Harshit17x/vetdock/releases/tag/v0.1.0

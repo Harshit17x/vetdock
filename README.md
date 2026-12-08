@@ -1,51 +1,122 @@
-# VetDock — 100% local, zero-login security & MCP supply-chain gate in one command
+<div align="center">
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/Harshit17x/vetdock/blob/main/LICENSE)
-[![CI](https://github.com/Harshit17x/vetdock/actions/workflows/ci.yml/badge.svg)](https://github.com/Harshit17x/vetdock/actions/workflows/ci.yml)
-[![npm version](https://img.shields.io/npm/v/vetdock.svg)](https://www.npmjs.com/package/vetdock)
-[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
+<img src="./docs/assets/logo-dark.svg#gh-dark-mode-only" alt="VetDock" width="420" height="96">
+<img src="./docs/assets/logo-light.svg#gh-light-mode-only" alt="VetDock" width="420" height="96">
 
-Catch leaked keys, open Supabase tables, unauthenticated API routes, and poisoned MCP servers **before you ship**. No account, no API key, no code leaving your machine.
+**100% local, zero-login pre-ship security & MCP supply-chain gate in one command.**
 
-![VetDock Demo](./docs/demo.gif)
+[![npm](https://img.shields.io/npm/v/vetdock?style=flat-square&color=10B981)](https://www.npmjs.com/package/vetdock)
+[![CI](https://img.shields.io/github/actions/workflow/status/Harshit17x/vetdock/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Harshit17x/vetdock/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](https://github.com/Harshit17x/vetdock/blob/main/LICENSE)
+[![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square)](https://nodejs.org)
+[![Telemetry: Zero](https://img.shields.io/badge/telemetry-zero-10B981?style=flat-square)](#privacy--zero-execution-guarantee)
+
+[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [10 Built-In Rules](#10-built-in-rules) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
+
+<a id="demo"></a>
+
+![VetDock Terminal Demo](./docs/demo.gif)
+
+<sub>One scan of the synthetic demo app takes about 60 ms. It finds leaked keys, Supabase tables without Row Level Security, a poisoned MCP tool, and MCP schemas that burn ~2,700 tokens every turn.</sub>
+
+</div>
+
+## Quick Start
+
+No signup, no config, no API key.
 
 ```bash
-npx vetdock scan .                                  # scan your app + MCP config
-npx vetdock inspect https://github.com/owner/repo   # vet an MCP server before you install it
+npx vetdock scan .                                       # your app + its MCP / agent config
+npx vetdock inspect https://github.com/owner/mcp-server  # vet an MCP server before you install it
+npx vetdock scan . --fix-prompt                          # checklist to paste into your AI coding agent
 ```
 
-You get an A–F grade, a pass/blocked ship gate, and redacted findings. Add `--fix-prompt` to get a checklist you can paste straight into your AI coding agent.
+You get an A–F grade, a **pass / blocked** ship gate (exit code `1` when blocked), and findings with every secret redacted.
 
 ## Why VetDock
 
-| | Runs 100% locally | No login / API key | App checks (Supabase RLS, auth routes) | MCP Context-Rot scoring | `--fix-prompt` |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **VetDock** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `snyk/agent-scan` | ⚠️ tool names & descriptions sent to Snyk's API | ❌ needs a Snyk API token | ❌ | ❌ | ❌ |
-| Cisco MCP Scanner | ⚠️ YARA local; LLM / API analyzers remote | ⚠️ API keys for LLM / API analyzers | ❌ | ❌ | ❌ |
-| Semgrep / Snyk (raw) | ⚠️ Semgrep CE local; Snyk Code is cloud | ⚠️ Snyk needs an account | ⚠️ generic rules, no RLS migration analysis | ❌ | ⚠️ paid AI fix |
+<div align="center">
+<img src="./docs/assets/benchmark-dark.svg#gh-dark-mode-only" alt="VetDock full-scan time: 0.17 s for a 10-file app, 0.43 s for a 76-file repo, 0.53 s median across 31 public repos" width="760">
+<img src="./docs/assets/benchmark-light.svg#gh-light-mode-only" alt="VetDock full-scan time: 0.17 s for a 10-file app, 0.43 s for a 76-file repo, 0.53 s median across 31 public repos" width="760">
+</div>
+
+<sub>Reproduce the first two bars with `npm run build && node scripts/benchmark.mjs`. Cloud SAST and LLM audits are not timed, because their latency depends on your account, upload, queue, and model.</sub>
+
+| | 100% local, offline | No account / API token | App pre-ship (secrets, RLS, auth) | MCP tool poisoning & hidden Unicode | Context-Rot token meter | `--fix-prompt` spec |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **VetDock** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `snyk/agent-scan` | ⚠️ tool names & descriptions sent to Snyk's API | ❌ Snyk API token | ❌ | ✅ | ❌ | ❌ |
+| Cisco MCP Scanner | ⚠️ YARA local; LLM / API analyzers remote | ⚠️ keys for LLM / API analyzers | ❌ | ✅ | ❌ | ❌ |
+| Semgrep / Snyk | ⚠️ Semgrep CE local; Snyk Code is cloud | ⚠️ Snyk needs an account | ⚠️ generic rules, no RLS migration analysis | ❌ | ❌ | ⚠️ paid AI fix |
+| LLM prompt audit | ❌ code sent to a model provider (unless self-hosted) | ❌ API key | ⚠️ non-deterministic | ⚠️ can be steered by the injection it reviews | ❌ | ⚠️ free-form |
 
 <sub>Based on each project's public documentation as of December 2026. Spotted something out of date? [Open an issue](https://github.com/Harshit17x/vetdock/issues).</sub>
 
-## The 10 built-in rules
+## How it works
 
-| ID | Detects | Default severity |
+```mermaid
+flowchart LR
+  A["Local dir<br/>or GitHub URL"] --> B["Walker<br/>git ls-files + ignore"]
+  B --> C["Classifier<br/>app / MCP / skill tags"]
+  C --> D["Lazy AST<br/>+ 10 deterministic rules"]
+  D --> E["Redactor<br/>+ Context-Rot meter"]
+  E --> F["Scorecard · --fix-prompt<br/>SARIF · PR comment"]
+```
+
+Nothing in the target is ever executed: no installs, no scripts, no `eval`. A GitHub URL is downloaded as an archive and read as plain text.
+
+## 10 Built-In Rules
+
+| ID | Severity | What it catches |
 | --- | --- | --- |
-| `VD-APP-001` | Exposed secrets, tracked `.env` files, client-exposed sensitive env vars (`NEXT_PUBLIC_*SECRET*`) | critical |
-| `VD-APP-002` | Supabase tables without Row Level Security, or `USING (true)` write policies, across all migrations | critical |
-| `VD-APP-003` | Unauthenticated API routes that write to the database or trigger admin / payment actions | high |
-| `VD-APP-004` | CORS that allows any or reflected origins **with credentials** | high |
-| `VD-APP-005` | SQL template interpolation, unsanitized `dangerouslySetInnerHTML`, dynamic shell `exec` | high |
-| `VD-MCP-001` | Hidden prompt injection: invisible Unicode, HTML comments, Base64 payloads in agent / skill files | critical |
-| `VD-MCP-002` | MCP tool descriptions with poisoned or stealth instructions ("don't tell the user…") | critical |
-| `VD-MCP-003` | MCP servers that read SSH keys, cloud credentials, browser cookie stores, or dump the whole environment | critical |
-| `VD-MCP-004` | Covert exfiltration: local file reads sent in outbound POSTs, `curl … \| sh` chains | high |
-| `VD-MCP-005` | Context Rot: MCP tool schemas that burn too many tokens on every turn | medium |
+| **App pre-ship gate** | | |
+| `VD-APP-001` | 🔴 critical | Exposed secrets, tracked `.env` files, client-exposed sensitive env vars (`NEXT_PUBLIC_*SECRET*`) |
+| `VD-APP-002` | 🔴 critical | Supabase tables without Row Level Security, or `USING (true)` / public write policies, across all migrations |
+| `VD-APP-003` | 🟠 high | Unauthenticated API routes that write to the database or trigger admin / payment actions |
+| `VD-APP-004` | 🟠 high | CORS that allows any or reflected origins **with credentials** |
+| `VD-APP-005` | 🟠 high | SQL template interpolation, unsanitized `dangerouslySetInnerHTML`, dynamic shell `exec` |
+| **MCP, agent skill & plugin supply chain** | | |
+| `VD-MCP-001` | 🔴 critical | Hidden prompt injection: invisible Unicode, HTML comments, Base64 payloads in agent / skill files |
+| `VD-MCP-002` | 🔴 critical | MCP tool descriptions with poisoned or stealth instructions ("don't tell the user…") |
+| `VD-MCP-003` | 🔴 critical | MCP servers that read SSH keys, cloud credentials, browser cookie stores, or dump the whole environment |
+| `VD-MCP-004` | 🟠 high | Covert exfiltration: local file reads sent in outbound POSTs, `curl … \| sh` chains |
+| `VD-MCP-005` | 🟡 medium | Context Rot: MCP tool schemas that burn too many tokens on every turn |
 
-Every rule is deterministic (AST, regex, entropy, and SQL parsing) and is tested against realistic look-alikes to keep false positives low. Run `npx vetdock rules` to list them.
+Every rule is deterministic (AST, regex, entropy, and SQL parsing). Each one is tested against realistic look-alikes and dogfooded on public repos to keep false positives low. Run `npx vetdock rules` to list them.
 
 <details>
-<summary><b>CLI options</b></summary>
+<summary><b>Sample <code>--fix-prompt</code> output (paste straight into Claude Code / Cursor)</b></summary>
+
+````markdown
+# VetDock Fix Checklist
+
+Target: `examples/vulnerable-vibe-app` | Mode: `all` | Grade: **F** (0/100) | Findings: **25**
+
+Work through the checklist below file by file. Fix every item carefully without disabling rules or bypassing authentication/validation.
+
+## `supabase/migrations/001_init.sql`
+
+- [ ] **VD-APP-002** (CRITICAL) — Line 4: Missing Supabase Row Level Security (RLS) or overly permissive write policy
+  ```text
+  CREATE TABLE IF NOT EXISTS public.invoices (
+  ```
+  - **Why:** Table "public.invoices" is created without an accompanying "ENABLE ROW LEVEL SECURITY" statement.
+  - **Fix:** Add "ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;" and create restrictive policies for each allowed role and operation.
+
+## `next.config.mjs`
+
+- [ ] **VD-APP-004** (HIGH) — Line 10: Overly permissive CORS configuration with credentials or unchecked origin reflection
+  ```text
+  { key: "Access-Control-Allow-Origin", value: "*" },
+  ```
+  - **Why:** Wildcard "Access-Control-Allow-Origin: *" is paired with "Access-Control-Allow-Credentials: true".
+  - **Fix:** Replace the wildcard origin with an explicit allowlist of trusted origins when credentials are enabled.
+````
+
+</details>
+
+<details>
+<summary><b>All CLI commands, flags & exit codes</b></summary>
 
 ```text
 vetdock scan [dir]            Full app + MCP scan (default: .)
@@ -64,7 +135,36 @@ vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
   --no-color                  Plain output
 ```
 
-The exit code is `0` when the gate passes, `1` when it is blocked, and `2` on a usage error.
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Ship gate passed |
+| `1` | Ship gate blocked (a finding at or above `--fail-on`) |
+| `2` | Usage error (bad flag, unreadable target) |
+
+</details>
+
+<details>
+<summary><b>Configuration (<code>.vetdockrc.json</code> & <code>.vetdockignore</code>)</b></summary>
+
+`npx vetdock init` writes both files with these defaults:
+
+```json
+{
+  "failOn": "high",
+  "ignoreRules": [],
+  "ignorePaths": [],
+  "contextRotThresholdTokens": 2500
+}
+```
+
+| Key | Effect |
+| --- | --- |
+| `failOn` | Lowest severity that blocks the ship gate (`critical`, `high`, `medium`, `low`, `info`) |
+| `ignoreRules` | Rule IDs to skip, e.g. `["VD-MCP-005"]` |
+| `ignorePaths` | Extra `.gitignore`-style patterns to skip |
+| `contextRotThresholdTokens` | Per-server token budget for `VD-MCP-005` |
+
+`.vetdockignore` uses `.gitignore` syntax. The `--fail-on` flag overrides `failOn`.
 
 </details>
 
@@ -74,42 +174,51 @@ The exit code is `0` when the gate passes, `1` when it is blocked, and `2` on a 
 # .github/workflows/vetdock.yml
 name: VetDock
 on: [pull_request]
-
 permissions:
   contents: read
-  pull-requests: write # sticky PR summary comment
-
+  pull-requests: write # sticky PR scorecard comment
 jobs:
   vetdock:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: Harshit17x/vetdock/action@v0.1.0
-        with:
-          fail-on: high        # critical | high | medium | low | info
-          mode: all            # all | app | mcp
-          comment-on-pr: true
 ```
 
-Outputs: `grade`, `score`, `passed`. Need code-scanning alerts as well? Run `npx vetdock scan . --sarif vetdock.sarif` and upload the file with `github/codeql-action/upload-sarif`.
+Optional inputs are `fail-on`, `mode`, and `comment-on-pr`. Outputs are `grade`, `score`, and `passed`. For code-scanning alerts, run `npx vetdock scan . --sarif vetdock.sarif` and upload the file with `github/codeql-action/upload-sarif`.
 
-## Privacy guarantee
+## Privacy & zero-execution guarantee
 
-- **100% local.** Your source code never leaves your machine or CI runner.
-- **Zero telemetry.** No analytics, pings, or update checks.
-- **Zero login.** No account, token, or API key.
-- **No LLM calls.** Every rule is deterministic.
-- **Never runs scanned code.** No installs, no scripts, no `eval`.
-- **Secrets redacted.** Every snippet is masked before it is printed or written.
+> [!IMPORTANT]
+> - **100% local, deterministic analysis.** Your source code never leaves your machine or CI runner.
+> - **Zero runtime LLM calls.** Every rule is AST, regex, entropy, or SQL parsing.
+> - **Zero telemetry.** No analytics, pings, or update checks.
+> - **Zero execution of inspected code.** No installs, no scripts, no `eval`.
+> - **Automatic secret redaction.** Every snippet is masked before it is printed or written.
+>
+> The only network access is `vetdock inspect <github-url>` downloading the archive you asked for.
 
-The only network access is `vetdock inspect <github-url>` downloading the archive you asked for. Details are in [SECURITY.md](https://github.com/Harshit17x/vetdock/blob/main/SECURITY.md).
+## Contributing & security
 
-## Contributing
+- **Add a rule:** a rule is one file plus at least 2 positive and 2 negative fixtures. See [CONTRIBUTING.md](https://github.com/Harshit17x/vetdock/blob/main/CONTRIBUTING.md).
+- **Pick up a rule request:** browse [`good first issue`](https://github.com/Harshit17x/vetdock/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) for open rule requests.
+- **Report a false positive:** open an issue with a minimal snippet. False-positive fixes ship with regression tests.
 
-New rules, false-positive reports, and fixes are all welcome. A rule is one file plus at least 2 positive and 2 negative fixtures; see [CONTRIBUTING.md](https://github.com/Harshit17x/vetdock/blob/main/CONTRIBUTING.md). Please follow our [Code of Conduct](https://github.com/Harshit17x/vetdock/blob/main/CODE_OF_CONDUCT.md).
+Found a vulnerability in VetDock itself? Please follow [SECURITY.md](https://github.com/Harshit17x/vetdock/blob/main/SECURITY.md) and don't open a public issue. Everyone here follows the [Code of Conduct](https://github.com/Harshit17x/vetdock/blob/main/CODE_OF_CONDUCT.md).
+
+## Sponsors
+
+VetDock is free, local, and Apache-2.0 licensed. Sponsorship pays for new rules and false-positive triage.
+
+- **Individuals:** [sponsor on GitHub](https://github.com/sponsors/Harshit17x)
+- **Companies:** [corporate sponsorship](https://github.com/sponsors/Harshit17x) gets your logo here and priority rule requests
 
 ---
 
-If VetDock caught something before your users did, a ⭐ [star](https://github.com/Harshit17x/vetdock) helps others find it, and [sponsoring](https://github.com/sponsors/Harshit17x) keeps it free and local.
+<div align="center">
+
+If VetDock caught something before your users did, a ⭐ [star](https://github.com/Harshit17x/vetdock) helps other builders find it.
 
 [Apache-2.0](https://github.com/Harshit17x/vetdock/blob/main/LICENSE) © Harshit Bisht
+
+</div>

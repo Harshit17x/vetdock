@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="96" viewBox="0 0 420 96" role="img" aria-label="VetDock: pre-ship and MCP security gate">
+  <title>VetDock</title>
+  <g transform="translate(16 12)">
+    <path d="M36 2 L66 13 V38 C66 55 53 67 36 72 C19 67 6 55 6 38 V13 Z" fill="none" stroke="#10B981" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M22 28 L32 37 L22 46" fill="none" stroke="#F8FAFC" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="37" y="43" width="15" height="4.5" rx="2.25" fill="#10B981"/>
+  </g>
+  <text x="102" y="53" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="42" font-weight="800" letter-spacing="-1" fill="#F8FAFC">Vet<tspan fill="#10B981">Dock</tspan></text>
+  <text x="104" y="76" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.8" fill="#94A3B8">PRE-SHIP &amp; MCP SECURITY GATE</text>
+</svg>
