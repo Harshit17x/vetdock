@@ -47,6 +47,34 @@ describe("vetdock CLI integration", () => {
     expect(tipLine).not.toContain("scan . --fix-prompt");
   });
 
+  it.each([
+    ["scan", "--quiet"],
+    ["inspect", "-q"],
+  ])("prints one blocked scorecard line for %s %s", async (command, flag) => {
+    const cap = captureCli();
+    const code = await runCli(["node", "vetdock", command, CANARY_DIR, flag, "--no-color"], cap.io);
+
+    expect(code).toBe(1);
+    expect(cap.stdout).toHaveLength(1);
+    expect(cap.stdout[0]).toMatch(/^\s*SHIP GATE: BLOCKED +Grade: [A-F] +Score: \d+\/100$/);
+    expect(cap.stderr).toEqual([]);
+  });
+
+  it("preserves passing and error exit codes in quiet mode", async () => {
+    const cleanDir = await mkdtemp(join(tmpdir(), "vetdock-quiet-"));
+    tempDirs.push(cleanDir);
+    await writeFile(join(cleanDir, "clean.ts"), "export const value = 1;\n");
+    const cap = captureCli();
+
+    expect(await runCli(["node", "vetdock", "scan", cleanDir, "-q", "--no-color"], cap.io)).toBe(0);
+    expect(cap.stdout).toEqual([expect.stringMatching(/SHIP GATE: PASSED +Grade: A +Score: 100\/100$/)]);
+
+    const errCap = captureCli();
+    expect(await runCli(["node", "vetdock", "scan", cleanDir, "--quiet", "--mode", "bogus"], errCap.io)).toBe(2);
+    expect(errCap.stdout).toEqual([]);
+    expect(errCap.stderr).toEqual([expect.stringContaining("bogus")]);
+  });
+
   it("outputs valid JSON, valid SARIF 2.1.0, and structured --fix-prompt Markdown on canary app", async () => {
     const sarifDir = await mkdtemp(join(tmpdir(), "vetdock-sarif-"));
     tempDirs.push(sarifDir);
@@ -54,7 +82,7 @@ describe("vetdock CLI integration", () => {
 
     const jsonCap = captureCli();
     const jsonCode = await runCli(
-      ["node", "vetdock", "scan", CANARY_DIR, "--json", "--sarif", sarifPath],
+      ["node", "vetdock", "scan", CANARY_DIR, "--json", "--sarif", sarifPath, "--quiet"],
       jsonCap.io,
     );
     expect(jsonCode).toBe(1);
@@ -73,7 +101,7 @@ describe("vetdock CLI integration", () => {
 
     const promptCap = captureCli();
     const promptCode = await runCli(
-      ["node", "vetdock", "scan", CANARY_DIR, "--fix-prompt"],
+      ["node", "vetdock", "scan", CANARY_DIR, "--fix-prompt", "--quiet"],
       promptCap.io,
     );
     expect(promptCode).toBe(1);
@@ -81,6 +109,16 @@ describe("vetdock CLI integration", () => {
     expect(promptText).toContain("# VetDock Fix Checklist");
     expect(promptText).toContain("- [ ] **VD-APP-");
     expect(promptText).toContain("- [ ] **VD-MCP-");
+  });
+
+  it("keeps SARIF stdout free of terminal output in quiet mode", async () => {
+    const cap = captureCli();
+    const code = await runCli(["node", "vetdock", "scan", CANARY_DIR, "--sarif=-", "--quiet"], cap.io);
+
+    expect(code).toBe(1);
+    expect(cap.stdout).toHaveLength(1);
+    expect(JSON.parse(cap.stdout[0]!)).toMatchObject({ version: "2.1.0" });
+    expect(cap.stderr).toEqual([]);
   });
 
   it("supports inspect, rules, init, --staged, and exits 2 on invalid arguments", async () => {

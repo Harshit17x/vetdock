@@ -34,6 +34,7 @@ export interface ScanCommandOptions {
   readonly json?: boolean;
   readonly sarif?: string;
   readonly markdown?: boolean;
+  readonly quiet?: boolean;
   readonly staged?: boolean;
   readonly failOn?: string;
   readonly rule?: string | string[];
@@ -179,6 +180,7 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
     io.stdout(
       formatTerminalReport(result, {
         color: options.color,
+        quiet: options.quiet,
         command: defaultMode === "mcp" ? "inspect" : "scan",
       }),
     );
