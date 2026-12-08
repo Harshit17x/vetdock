@@ -60,8 +60,10 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-<CONDUCT_CONTACT_EMAIL>.
+reported privately to the community leaders responsible for enforcement by
+emailing the maintainer at the address on the
+[@Harshit17x GitHub profile](https://github.com/Harshit17x), with
+`[vetdock conduct]` in the subject line.
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

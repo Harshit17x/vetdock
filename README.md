@@ -21,11 +21,11 @@ You get an A–F grade, a pass/blocked ship gate, and redacted findings. Add `--
 | | Runs 100% locally | No login / API key | App checks (Supabase RLS, auth routes) | MCP Context-Rot scoring | `--fix-prompt` |
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **VetDock** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `snyk/agent-scan` | ⚠️ tool metadata sent to a cloud API | ⚠️ | ❌ | ❌ | ❌ |
-| Cisco MCP Scanner | ⚠️ YARA local; LLM / API analyzers remote | ⚠️ keys for full analysis | ❌ | ❌ | ❌ |
+| `snyk/agent-scan` | ⚠️ tool names & descriptions sent to Snyk's API | ❌ needs a Snyk API token | ❌ | ❌ | ❌ |
+| Cisco MCP Scanner | ⚠️ YARA local; LLM / API analyzers remote | ⚠️ API keys for LLM / API analyzers | ❌ | ❌ | ❌ |
 | Semgrep / Snyk (raw) | ⚠️ Semgrep CE local; Snyk Code is cloud | ⚠️ Snyk needs an account | ⚠️ generic rules, no RLS migration analysis | ❌ | ⚠️ paid AI fix |
 
-<sub>Based on each project's public documentation at the time of writing. Spotted something out of date? [Open an issue](https://github.com/Harshit17x/vetdock/issues).</sub>
+<sub>Based on each project's public documentation as of December 2026. Spotted something out of date? [Open an issue](https://github.com/Harshit17x/vetdock/issues).</sub>
 
 ## The 10 built-in rules
 

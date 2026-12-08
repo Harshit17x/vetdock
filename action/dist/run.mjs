@@ -23518,11 +23518,11 @@ var BUILTIN_RULES = Object.freeze([...APP_RULES, ...MCP_RULES]);
 var processArgs = process.argv;
 var platformInfo = `${process.platform}-${process.arch} node-${process.version}`;
 
-// packages/cli/dist/commands/init.js
+// packages/cli/src/commands/init.ts
 import { access, writeFile } from "fs/promises";
 import { resolve as resolve4 } from "path";
 
-// packages/cli/dist/config.js
+// packages/cli/src/config.ts
 import { execFileSync as execFileSync2 } from "child_process";
 import { readFile as readFile2 } from "fs/promises";
 import { resolve as resolve5 } from "path";
@@ -23561,7 +23561,7 @@ async function loadRcConfig(rootDir) {
   };
 }
 
-// packages/cli/dist/fetchers/github.js
+// packages/cli/src/fetchers/github.ts
 import { mkdir, mkdtemp, rm, stat as stat3, writeFile as writeFile2 } from "fs/promises";
 import { tmpdir } from "os";
 import { dirname as dirname2, join as join2, resolve as resolve6, sep as sep2 } from "path";
@@ -23569,11 +23569,11 @@ import { gunzipSync } from "zlib";
 var MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 var MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
 
-// packages/cli/dist/commands/scan.js
+// packages/cli/src/commands/scan.ts
 import { mkdir as mkdir2, writeFile as writeFile3 } from "fs/promises";
 import { dirname as dirname3, resolve as resolve7 } from "path";
 
-// packages/cli/dist/reporters/markdown.js
+// packages/cli/src/reporters/markdown.ts
 function formatMarkdownReport(result) {
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of result.findings) {
@@ -23589,9 +23589,13 @@ function formatMarkdownReport(result) {
   lines.push(`| **Grade / Score** | **${result.grade}** (${result.score}/100) |`);
   lines.push(`| **Mode** | \`${result.mode}\` |`);
   lines.push(`| **Files Scanned** | ${result.filesScanned} (${result.durationMs}ms) |`);
-  lines.push(`| **Findings** | ${SEVERITIES.map((s) => `${s}: ${counts[s]}`).join(" \xB7 ")} |`);
+  lines.push(
+    `| **Findings** | ${SEVERITIES.map((s) => `${s}: ${counts[s]}`).join(" \xB7 ")} |`
+  );
   if (result.contextRot && result.contextRot.serverCount > 0) {
-    lines.push(`| **Context Rot** | **${result.contextRot.status.toUpperCase()}** (${result.contextRot.totalTools} tools, ~${result.contextRot.estimatedSchemaTokens} tokens/turn) |`);
+    lines.push(
+      `| **Context Rot** | **${result.contextRot.status.toUpperCase()}** (${result.contextRot.totalTools} tools, ~${result.contextRot.estimatedSchemaTokens} tokens/turn) |`
+    );
   }
   lines.push("");
   if (result.findings.length === 0) {
@@ -23600,7 +23604,9 @@ function formatMarkdownReport(result) {
   }
   for (const f of result.findings) {
     lines.push("<details>");
-    lines.push(`<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${f.title} (<code>${f.file}:${f.line}</code>)</summary>`);
+    lines.push(
+      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${f.title} (<code>${f.file}:${f.line}</code>)</summary>`
+    );
     lines.push("");
     if (f.snippet) {
       lines.push("```text");
@@ -23615,20 +23621,16 @@ function formatMarkdownReport(result) {
   return lines.join("\n");
 }
 
-// packages/cli/dist/reporters/terminal.js
+// packages/cli/src/reporters/terminal.ts
 var import_picocolors = __toESM(require_picocolors(), 1);
 function shellQuote(value) {
-  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value))
-    return value;
+  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value)) return value;
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 function shouldUseColor(explicit) {
-  if (explicit === false)
-    return false;
-  if (process.env["NO_COLOR"] !== void 0 && process.env["NO_COLOR"] !== "")
-    return false;
-  if (explicit === true)
-    return true;
+  if (explicit === false) return false;
+  if (process.env["NO_COLOR"] !== void 0 && process.env["NO_COLOR"] !== "") return false;
+  if (explicit === true) return true;
   return import_picocolors.default.isColorSupported;
 }
 function padRight(text, width) {
@@ -23648,19 +23650,27 @@ function formatTerminalReport(result, options = {}) {
   lines.push("");
   lines.push(`${c.bold(c.cyan("VetDock"))} ${c.dim(`v${result.version}`)}  ${gateLabel}`);
   lines.push(ruleLine);
-  lines.push(`  ${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(`${result.score}/100`)}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`);
+  lines.push(
+    `  ${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
+      `${result.score}/100`
+    )}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`
+  );
   lines.push(`  ${c.bold("Target:")} ${result.target}`);
-  lines.push(`  ${c.bold("Findings:")} ` + [
-    c.red(`critical:${counts.critical}`),
-    c.yellow(`high:${counts.high}`),
-    c.cyan(`medium:${counts.medium}`),
-    c.dim(`low:${counts.low}`),
-    c.dim(`info:${counts.info}`)
-  ].join("  "));
+  lines.push(
+    `  ${c.bold("Findings:")} ` + [
+      c.red(`critical:${counts.critical}`),
+      c.yellow(`high:${counts.high}`),
+      c.cyan(`medium:${counts.medium}`),
+      c.dim(`low:${counts.low}`),
+      c.dim(`info:${counts.info}`)
+    ].join("  ")
+  );
   if (result.contextRot && result.contextRot.serverCount > 0) {
     const rot = result.contextRot;
     const rotColor = rot.status === "bloated" ? c.red : rot.status === "moderate" ? c.yellow : c.green;
-    lines.push(`  ${c.bold("Context Rot:")} ${rotColor(rot.status.toUpperCase())} (${rot.totalTools} tools across ${rot.serverCount} server(s), ~${rot.estimatedSchemaTokens} tokens/turn)`);
+    lines.push(
+      `  ${c.bold("Context Rot:")} ${rotColor(rot.status.toUpperCase())} (${rot.totalTools} tools across ${rot.serverCount} server(s), ~${rot.estimatedSchemaTokens} tokens/turn)`
+    );
   }
   lines.push(ruleLine);
   if (result.findings.length === 0) {
@@ -23668,15 +23678,13 @@ function formatTerminalReport(result, options = {}) {
     lines.push(`  ${c.green("\u2713")} No security issues detected.`);
   } else {
     const bySeverity = /* @__PURE__ */ new Map();
-    for (const sev of SEVERITIES)
-      bySeverity.set(sev, []);
+    for (const sev of SEVERITIES) bySeverity.set(sev, []);
     for (const finding of result.findings) {
       bySeverity.get(finding.severity)?.push(finding);
     }
     for (const sev of SEVERITIES) {
       const group = bySeverity.get(sev) ?? [];
-      if (group.length === 0)
-        continue;
+      if (group.length === 0) continue;
       const sevBadge = sev === "critical" ? c.bgRed(c.white(` ${sev.toUpperCase()} (${group.length}) `)) : sev === "high" ? c.bgYellow(c.black(` ${sev.toUpperCase()} (${group.length}) `)) : sev === "medium" ? c.bgCyan(c.black(` ${sev.toUpperCase()} (${group.length}) `)) : c.dim(`[${sev.toUpperCase()} (${group.length})]`);
       lines.push("");
       lines.push(`  ${sevBadge}`);
@@ -23702,7 +23710,11 @@ function formatTerminalReport(result, options = {}) {
   }
   if (result.findings.length > 0) {
     lines.push(ruleLine);
-    lines.push(`  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold(`npx vetdock ${options.command ?? "scan"} ${shellQuote(result.target || ".")} --fix-prompt`)}`);
+    lines.push(
+      `  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold(
+        `npx vetdock ${options.command ?? "scan"} ${shellQuote(result.target || ".")} --fix-prompt`
+      )}`
+    );
   }
   lines.push("");
   return lines.join("\n");

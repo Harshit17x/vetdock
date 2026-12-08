@@ -13,10 +13,9 @@ VetDock is a security tool, so we hold it to the standard we ask of the code it 
 
 **Please do not open a public issue, discussion, or pull request for a security problem.**
 
-Report it privately through either channel:
+Report it privately through **GitHub Security Advisories**: go to the [Security tab](https://github.com/Harshit17x/vetdock/security/advisories/new) of this repository and click **Report a vulnerability**. This opens a private advisory that only the maintainers can see.
 
-1. **GitHub Security Advisories (preferred).** Go to the [Security tab](https://github.com/Harshit17x/vetdock/security/advisories/new) of this repository and click **Report a vulnerability**. This opens a private advisory that only the maintainers can see.
-2. **Email:** `<SECURITY_CONTACT_EMAIL>`. Put `[vetdock security]` in the subject line.
+If you cannot use GitHub, email the maintainer at the address on the [@Harshit17x GitHub profile](https://github.com/Harshit17x) with `[vetdock security]` in the subject line.
 
 Please include:
 
