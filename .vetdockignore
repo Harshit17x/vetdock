@@ -1,3 +1,4 @@
-# Ignore synthetic canary app and adversarial test fixtures
+# Ignore synthetic canary app and test fixtures
 examples/
 packages/*/tests/
+action/tests/

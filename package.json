@@ -10,9 +10,10 @@
     "packages/*"
   ],
   "scripts": {
-    "typecheck": "tsc -b packages/core packages/rules packages/cli && npm run typecheck --workspaces --if-present",
+    "typecheck": "tsc -b packages/core packages/rules packages/cli && tsc -p action/tsconfig.json --noEmit && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
-    "build": "tsc -b packages/core packages/rules packages/cli && npm run build --workspaces --if-present"
+    "build": "tsc -b packages/core packages/rules packages/cli && npm run build --workspaces --if-present && tsup --config action/tsup.config.ts",
+    "build:action": "tsup --config action/tsup.config.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

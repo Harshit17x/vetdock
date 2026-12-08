@@ -1,0 +1,39 @@
+name: "VetDock Pre-Ship & MCP Security Scan"
+description: "Deterministic static security and MCP supply-chain scanner for apps, AI agent skills, and MCP servers."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Target directory to scan"
+    required: false
+    default: "."
+  mode:
+    description: "Scan mode: all, app, or mcp"
+    required: false
+    default: "all"
+  fail-on:
+    description: "Failure severity threshold: critical, high, medium, low, or info"
+    required: false
+    default: "high"
+  comment-on-pr:
+    description: "Post or update a sticky VetDock summary comment on pull requests"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to post pull request comments"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  grade:
+    description: "Overall A-F security grade"
+  score:
+    description: "Numeric security score (0-100)"
+  passed:
+    description: "Whether the scan passed the configured fail-on gate (true/false)"
+
+runs:
+  using: "node20"
+  main: "dist/run.mjs"
