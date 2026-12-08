@@ -128,6 +128,7 @@ vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
   --fail-on <severity>        Ship-gate threshold: critical, high, medium, low
   --fix-prompt                AI-ready Markdown fix checklist
   --json                      JSON ScanResult
+  -q, --quiet                 One-line Ship Gate scorecard in terminal output
   --sarif <file>              SARIF 2.1.0 for GitHub code scanning
   --markdown                  PR-comment Markdown
   --staged                    Only git-staged files (pre-commit hook)

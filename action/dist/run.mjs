@@ -23639,21 +23639,23 @@ function padRight(text, width) {
 function formatTerminalReport(result, options = {}) {
   const useColor = shouldUseColor(options.color);
   const c = import_picocolors.default.createColors(useColor);
+  const gateLabel = result.passed ? c.bgGreen(c.black(" SHIP GATE: PASSED ")) : c.bgRed(c.white(" SHIP GATE: BLOCKED "));
+  const gradeColor = result.grade === "A" ? c.green : result.grade === "B" ? c.cyan : result.grade === "C" ? c.yellow : c.red;
+  const gradeAndScore = `${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
+    `${result.score}/100`
+  )}`;
+  if (options.quiet) return `${gateLabel}  ${gradeAndScore}`;
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of result.findings) {
     counts[f.severity] += 1;
   }
-  const gateLabel = result.passed ? c.bgGreen(c.black(" SHIP GATE: PASSED ")) : c.bgRed(c.white(" SHIP GATE: BLOCKED "));
-  const gradeColor = result.grade === "A" ? c.green : result.grade === "B" ? c.cyan : result.grade === "C" ? c.yellow : c.red;
   const lines = [];
   const ruleLine = c.dim("\u2500".repeat(66));
   lines.push("");
   lines.push(`${c.bold(c.cyan("VetDock"))} ${c.dim(`v${result.version}`)}  ${gateLabel}`);
   lines.push(ruleLine);
   lines.push(
-    `  ${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
-      `${result.score}/100`
-    )}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`
+    `  ${gradeAndScore}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`
   );
   lines.push(`  ${c.bold("Target:")} ${result.target}`);
   lines.push(

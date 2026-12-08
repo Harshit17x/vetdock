@@ -38,6 +38,7 @@ function addScanFlags(cmd: ReturnType<ReturnType<typeof cac>["command"]>): void 
     .option("--json", "Output JSON ScanResult")
     .option("--sarif <file>", "Write SARIF 2.1.0 report to file")
     .option("--markdown", "Output GitHub PR Markdown report")
+    .option("-q, --quiet", "Print only the one-line Ship Gate scorecard in terminal output")
     .option("--staged", "Scan only git-staged files")
     .option("--fail-on <severity>", "Failure threshold: critical, high, medium, or low")
     .option("--rule <id>", "Run only specified rule ID (repeatable or comma-separated)")

@@ -3,6 +3,7 @@ import { SEVERITIES, type Finding, type ScanResult, type Severity } from "@vetdo
 
 export interface TerminalFormatOptions {
   readonly color?: boolean;
+  readonly quiet?: boolean;
   /** CLI command that produced the result, echoed in the footer tip. Defaults to `scan`. */
   readonly command?: "scan" | "inspect";
 }
@@ -28,11 +29,6 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
   const useColor = shouldUseColor(options.color);
   const c = pc.createColors(useColor);
 
-  const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
-  for (const f of result.findings) {
-    counts[f.severity] += 1;
-  }
-
   const gateLabel = result.passed ? c.bgGreen(c.black(" SHIP GATE: PASSED ")) : c.bgRed(c.white(" SHIP GATE: BLOCKED "));
   const gradeColor =
     result.grade === "A"
@@ -42,6 +38,16 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
         : result.grade === "C"
           ? c.yellow
           : c.red;
+  const gradeAndScore = `${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
+    `${result.score}/100`,
+  )}`;
+
+  if (options.quiet) return `${gateLabel}  ${gradeAndScore}`;
+
+  const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of result.findings) {
+    counts[f.severity] += 1;
+  }
 
   const lines: string[] = [];
   const ruleLine = c.dim("─".repeat(66));
@@ -50,9 +56,7 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
   lines.push(`${c.bold(c.cyan("VetDock"))} ${c.dim(`v${result.version}`)}  ${gateLabel}`);
   lines.push(ruleLine);
   lines.push(
-    `  ${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
-      `${result.score}/100`,
-    )}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`,
+    `  ${gradeAndScore}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`,
   );
   lines.push(`  ${c.bold("Target:")} ${result.target}`);
   lines.push(
