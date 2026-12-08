@@ -6,6 +6,7 @@ All notable changes to VetDock are documented here. The format follows [Keep a C
 
 ### Added
 
+- `VD-MCP-006` MCP path traversal: flags MCP tool handlers (JS/TS `server.tool`, `registerTool`, `setRequestHandler`; Python `@mcp.tool()`) that pass a model-supplied path to the filesystem without a containment check.
 - `scan` and `inspect` accept `-q, --quiet` to print a one-line Ship Gate scorecard in terminal output.
 
 ## [0.1.0] - 2026-12-08

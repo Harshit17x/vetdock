@@ -16,6 +16,7 @@ import { vdMcp002ToolPoisoning } from "./mcp/VD-MCP-002-tool-poisoning.js";
 import { vdMcp003CredentialStoreAccess } from "./mcp/VD-MCP-003-credential-store-access.js";
 import { vdMcp004CovertExfiltration } from "./mcp/VD-MCP-004-covert-exfiltration.js";
 import { vdMcp005ContextRotBloat } from "./mcp/VD-MCP-005-context-rot-bloat.js";
+import { vdMcp006McpPathTraversal } from "./mcp/VD-MCP-006-mcp-path-traversal.js";
 
 export const RULES_VERSION = "0.1.0";
 
@@ -30,6 +31,7 @@ export {
   vdMcp003CredentialStoreAccess,
   vdMcp004CovertExfiltration,
   vdMcp005ContextRotBloat,
+  vdMcp006McpPathTraversal,
   analyzeContextRot,
   estimateFileContextRot,
   estimateMcpServers,
@@ -50,6 +52,7 @@ export const MCP_RULES: readonly Rule[] = Object.freeze([
   vdMcp003CredentialStoreAccess,
   vdMcp004CovertExfiltration,
   vdMcp005ContextRotBloat,
+  vdMcp006McpPathTraversal,
 ]);
 
 export const BUILTIN_RULES: readonly Rule[] = Object.freeze([...APP_RULES, ...MCP_RULES]);

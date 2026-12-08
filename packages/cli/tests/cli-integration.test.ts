@@ -90,14 +90,14 @@ describe("vetdock CLI integration", () => {
     const parsed = JSON.parse(jsonCap.stdout.join("\n")) as ScanResult;
     expect(parsed.grade).toBe("F");
     expect(parsed.passed).toBe(false);
-    expect(new Set(parsed.findings.map((f) => f.ruleId)).size).toBe(10);
+    expect(new Set(parsed.findings.map((f) => f.ruleId)).size).toBe(11);
 
     const sarif = JSON.parse(await readFile(sarifPath, "utf8")) as {
       version: string;
       runs: Array<{ results: unknown[] }>;
     };
     expect(sarif.version).toBe("2.1.0");
-    expect(sarif.runs[0]?.results.length).toBeGreaterThanOrEqual(10);
+    expect(sarif.runs[0]?.results.length).toBeGreaterThanOrEqual(11);
 
     const promptCap = captureCli();
     const promptCode = await runCli(
@@ -133,12 +133,12 @@ describe("vetdock CLI integration", () => {
     expect(inspectResult.mode).toBe("mcp");
     expect(inspectResult.findings.every((f) => f.ruleId.startsWith("VD-MCP-"))).toBe(true);
 
-    // 2. rules command lists all 10 rules
+    // 2. rules command lists all 11 rules
     const rulesCap = captureCli();
     const rulesCode = await runCli(["node", "vetdock", "rules", "--no-color"], rulesCap.io);
     expect(rulesCode).toBe(0);
     expect(rulesCap.stdout.join("\n")).toContain("VD-APP-001");
-    expect(rulesCap.stdout.join("\n")).toContain("VD-MCP-005");
+    expect(rulesCap.stdout.join("\n")).toContain("VD-MCP-006");
 
     // 3. init creates .vetdockrc.json and .vetdockignore safely and is idempotent
     const initDir = await mkdtemp(join(tmpdir(), "vetdock-init-"));
