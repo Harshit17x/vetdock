@@ -1,6 +1,7 @@
 import { shannonEntropy, type Finding, type Rule, type ScannedFile } from "@vetdock/core";
 import { getNodeLoc, getPropertyKeyName, isAstNode, lineSnippet, staticStringValue, walkAst, type AstNode } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
+import { isTestOrFixturePath } from "../utils/paths.js";
 
 const ENV_TEMPLATE_NAME_RE = /\.(?:example|sample|template|dist)(?:\.|$)/i;
 
@@ -20,7 +21,15 @@ const BENIGN_ASSIGN_KEY_RE =
   /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|STORAGE_?KEY|LOOKUP_?KEY|ROUTE_?KEY|ROW_?KEY|OBJECT_?KEY|SEARCH_?KEY|IDEMPOTENCY_?KEY|DEDUPE_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
 
 const PLACEHOLDER_VALUE_RE =
-  /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|\.\.\.|<[^<>]*>)/i;
+  /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|not[_-]?(?:a[_-]?)?real|do[_-]?not[_-]?use|\.\.\.|<[^<>]*>)/i;
+/** Template / CI interpolation anywhere in the value: `${VAR}`, Azure `$(Build.X)`, `{{ secrets.X }}`, Ruby `#{x}`. */
+const INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
+/** Publishable client keys: Supabase `sb_publishable_…`, Stripe `pk_live_…` / `pk_test_…`. */
+const PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_)/;
+/** Native Firebase config files ship their `AIza…` key inside the app binary by design. */
+const FIREBASE_NATIVE_CONFIG_RE = /^(?:google-services\.json|GoogleService-Info\.plist)$/;
+/** Object keys that are file paths (`"src/lib/tokenizer.ts": "<sha256>"` in a hash manifest), not credential names. */
+const FILE_PATH_KEY_RE = /[\\/]|\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|py|go|rs|sql|css|scss|html|txt|lock|sh)$/i;
 /** The same character repeated 10+ times (`aaaaaaaaaa`, `**********`). */
 const REPEATED_CHAR_RE = /(.)\1{9,}/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,10 +91,41 @@ function basenameOf(path: string): string {
 function isPlaceholder(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length === 0) return true;
-  if (ENV_REF_RE.test(trimmed)) return true;
+  if (ENV_REF_RE.test(trimmed) || INTERPOLATION_RE.test(trimmed)) return true;
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return true;
   if (REPEATED_CHAR_RE.test(trimmed)) return true;
+  return hasSequentialRun(trimmed, 6);
+}
+
+/**
+ * Hand-typed fixtures read like `sk_live_ABCDEFGH`, `vbt_1234567890`, or
+ * `0123456789abcdef`. A run of 6+ consecutive ascending characters
+ * (case-insensitive) almost never occurs in a random credential (~1e-8 per key).
+ */
+function hasSequentialRun(value: string, minRun: number): boolean {
+  const lower = value.toLowerCase();
+  let run = 1;
+  for (let i = 1; i < lower.length; i++) {
+    const prev = lower.charCodeAt(i - 1);
+    const cur = lower.charCodeAt(i);
+    const alnum = (c: number) => (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+    run = alnum(prev) && alnum(cur) && cur === prev + 1 ? run + 1 : 1;
+    if (run >= minRun) return true;
+  }
   return false;
+}
+
+/** Regex source held in a constant: `"(?:token|secret|api[_-]?key)"`. */
+function isRegexSource(value: string): boolean {
+  if (/\(\?[:=!<]/.test(value)) return true;
+  return (value.match(/\\[bdswBDSW]|\[[^\]\s]{1,12}\][?*+]/g) ?? []).length >= 2;
+}
+
+/** `eyJ….<payload>.…` whose payload is not base64url JSON (`eyJhbGciOiJIUzI1NiJ9.legacy-anon-key.signature`). */
+function isFakeJwtShape(value: string): boolean {
+  const parts = value.split(".");
+  if (parts.length !== 3 || !value.startsWith("eyJ")) return false;
+  return decodeJwtClaims(value) === null;
 }
 
 function splitIdentifierWords(key: string): string[] {
@@ -147,14 +187,15 @@ function isHighEntropySecret(value: string): boolean {
   if (isPlaceholder(trimmed)) return false;
   if (UUID_RE.test(trimmed) || URL_WITHOUT_CREDS_RE.test(trimmed) || FILE_PATH_RE.test(trimmed)) return false;
   if (LOCAL_DEV_HOST_RE.test(trimmed)) return false;
-  if (isPublicRoleJwt(trimmed)) return false;
+  if (isPublicRoleJwt(trimmed) || isFakeJwtShape(trimmed)) return false;
+  if (PUBLISHABLE_KEY_VALUE_RE.test(trimmed) || isRegexSource(trimmed)) return false;
   if (isWordlikeIdentifier(trimmed) || isDelimitedWordSequence(trimmed)) return false;
   if (HEX_SECRET_RE.test(trimmed)) return shannonEntropy(trimmed) >= MIN_HEX_ENTROPY_BITS;
   return shannonEntropy(trimmed) >= MIN_ENTROPY_BITS;
 }
 
 function isSensitiveAssignKey(key: string): boolean {
-  if (!SENSITIVE_ASSIGN_KEY_RE.test(key)) return false;
+  if (!SENSITIVE_ASSIGN_KEY_RE.test(key) || FILE_PATH_KEY_RE.test(key)) return false;
   if (BENIGN_ASSIGN_KEY_RE.test(key) && !/(?:SECRET|SERVICE_?ROLE|PRIVATE_?KEY)/i.test(key)) {
     return false;
   }
@@ -199,7 +240,16 @@ function extractFallbackStringLiterals(node: unknown): Array<{ value: string; no
 interface PatternOptions {
   /** Firebase / Google browser keys are public by design (restricted by referrer and security rules). */
   readonly allowPublicGoogleKey?: boolean;
+  /**
+   * Test / fixture files: the whole literal (not only the matched token) must
+   * look real. `"raw failure: api_key=sk_live_ABCDEF…"` and truncated PEM
+   * headers are sanitizer fixtures, not leaks.
+   */
+  readonly fixtureContext?: boolean;
 }
+
+/** A PEM block in a fixture counts only with a realistic body (real RSA/EC keys are hundreds of base64 chars). */
+const MIN_REAL_PEM_BODY = 200;
 
 /** True when the literal is already covered by the pattern pass (avoids a second, entropy-based finding). */
 function matchesHighConfidencePattern(value: string): boolean {
@@ -252,6 +302,10 @@ function checkHighConfidencePatterns(
     if (!match) continue;
     const token = match[0];
     if (isPlaceholder(token)) continue;
+    if (options.fixtureContext) {
+      if (PLACEHOLDER_VALUE_RE.test(text) || hasSequentialRun(text, 6)) continue;
+      if (label === "Private key block" && (text.match(/[A-Za-z0-9+/=]/g) ?? []).length < MIN_REAL_PEM_BODY) continue;
+    }
     out.push(
       createFinding(vdApp001ExposedSecrets, {
         file: file.path,
@@ -276,6 +330,8 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[], namesOnly: boole
   const isEnv = file.tags.has("env");
   const isConfig = file.tags.has("config");
   if (!isEnv && !isConfig) return;
+  const nativeFirebaseConfig = FIREBASE_NATIVE_CONFIG_RE.test(basenameOf(file.path));
+  const fixtureContext = isTestOrFixturePath(file.path);
 
   for (let i = 0; i < file.lines.length; i++) {
     const rawLine = file.lines[i] ?? "";
@@ -328,7 +384,11 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[], namesOnly: boole
     }
 
     if (isConfig && !namesOnly) {
-      const matchedPattern = checkHighConfidencePatterns(file, line, trimmed, out);
+      const matchedPattern = checkHighConfidencePatterns(file, line, trimmed, out, {
+        allowPublicGoogleKey: nativeFirebaseConfig,
+        fixtureContext,
+      });
+      if (fixtureContext) continue; // only real-looking provider tokens are reported in fixtures
       const kvMatch = /["']?([A-Za-z_$][\w.-]*)["']?\s*[:=]\s*["']([^"'\n]+)["']/.exec(trimmed);
       if (kvMatch) {
         const key = kvMatch[1] ?? "";
@@ -378,6 +438,9 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   if (!ast) return;
   const patternLines = new Set<number>();
   const publicGoogleKeyNodes = new WeakSet<object>();
+  // Test files are full of hand-typed credentials for redaction/validation tests:
+  // only real-looking provider tokens are reported there, not entropy guesses.
+  const fixtureContext = isTestOrFixturePath(file.path);
 
   walkAst(ast, (node) => {
     if (node.type === "ObjectExpression") {
@@ -389,7 +452,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
       const value = staticStringValue(node);
       if (value !== null) {
         const loc = getNodeLoc(node);
-        const options = { allowPublicGoogleKey: publicGoogleKeyNodes.has(node) };
+        const options = { allowPublicGoogleKey: publicGoogleKeyNodes.has(node), fixtureContext };
         if (checkHighConfidencePatterns(file, loc.line, value, out, options)) {
           patternLines.add(loc.line);
         }
@@ -449,7 +512,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
       rhsNode = node["value"];
     }
 
-    if (assignKey && rhsNode && isSensitiveAssignKey(assignKey)) {
+    if (!fixtureContext && assignKey && rhsNode && isSensitiveAssignKey(assignKey)) {
       for (const lit of extractFallbackStringLiterals(rhsNode)) {
         if (publicGoogleKeyNodes.has(lit.node)) continue;
         const loc = getNodeLoc(lit.node);

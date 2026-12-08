@@ -279,7 +279,7 @@ function hasAuthVerification(node: AstNode, svixVerifiedInFile: boolean): boolea
   });
 
   // An API key / bearer header read that is then compared counts as a shared-secret check.
-  return found || (readsAuthHeader && comparesValues);
+  return found || (readsAuthHeader && comparesValues) || hasDenyGuard(node);
 }
 
 function extractSqlPreview(arg: unknown): string | null {
@@ -310,7 +310,11 @@ const EXTRA_WRITE_NAMES: ReadonlySet<string> = new Set([
   "findoneandreplace",
 ]);
 
-function isWriteCall(node: AstNode, execAliases: ReadonlySet<string>): boolean {
+function isWriteCall(
+  node: AstNode,
+  execAliases: ReadonlySet<string>,
+  memoryCollections: ReadonlySet<string> = EMPTY_SET,
+): boolean {
   if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return false;
   const chain = getCalleeChain(node["callee"]);
   if (chain.length === 0) return false;
@@ -341,7 +345,12 @@ function isWriteCall(node: AstNode, execAliases: ReadonlySet<string>): boolean {
     return lowerFull.startsWith("db.") || lowerFull.startsWith("pool.") || lowerFull.startsWith("client.");
   }
 
-  if (NON_DB_RECEIVERS.has(receiverSeg) || NON_DB_RECEIVER_RE.test(receiverSeg) || lowerFull.endsWith(".headers.set")) {
+  if (
+    NON_DB_RECEIVERS.has(receiverSeg) ||
+    NON_DB_RECEIVER_RE.test(receiverSeg) ||
+    lowerFull.endsWith(".headers.set") ||
+    (chain.length === 2 && memoryCollections.has(chain[0] ?? ""))
+  ) {
     return false;
   }
   if (LLM_CREATE_CHAIN_RE.test(callee)) return false;
@@ -365,11 +374,90 @@ function isWriteCall(node: AstNode, execAliases: ReadonlySet<string>): boolean {
   return false;
 }
 
-function hasWriteOperation(node: AstNode, execAliases: ReadonlySet<string>): boolean {
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+/** `const sessions = new Map()`: `.set` / `.delete` on these are in-memory bookkeeping, not data writes. */
+function collectMemoryCollections(ast: unknown): Set<string> {
+  const names = new Set<string>();
+  walkAst(ast, (node) => {
+    if (node.type !== "VariableDeclarator" && node.type !== "ClassProperty" && node.type !== "PropertyDefinition") return;
+    const target = node.type === "VariableDeclarator" ? node["id"] : node["key"];
+    const init = node.type === "VariableDeclarator" ? node["init"] : node["value"];
+    if (
+      isAstNode(target) &&
+      target.type === "Identifier" &&
+      isAstNode(init) &&
+      init.type === "NewExpression" &&
+      /^(?:Map|Set|WeakMap|WeakSet)$/.test(getCalleeName(init["callee"]) ?? "")
+    ) {
+      names.add(String(target["name"] ?? ""));
+    }
+  });
+  return names;
+}
+
+/** Status codes that mean "caller is not authenticated / not allowed". */
+const DENY_STATUS_CODES: ReadonlySet<number> = new Set([401, 403]);
+
+/**
+ * `if (!(await canEditPost(id))) return new Response(null, { status: 403 })`:
+ * a guard that ends the request with 401/403 is an authorization check, even
+ * when the helper's name gives nothing away.
+ */
+function hasDenyGuard(node: AstNode): boolean {
   let found = false;
   walkAst(node, (child) => {
     if (found) return false;
-    if (isWriteCall(child, execAliases)) {
+    if (child.type !== "IfStatement") return undefined;
+    walkAst(child["consequent"], (inner) => {
+      if (found) return false;
+      if (inner.type === "NumericLiteral" && DENY_STATUS_CODES.has(Number(inner["value"]))) found = true;
+      if (inner.type === "NewExpression" && /(?:Unauthori[sz]ed|Forbidden)/.test(getCalleeName(inner["callee"]) ?? "")) {
+        found = true;
+      }
+      return found ? false : undefined;
+    });
+    return found ? false : undefined;
+  });
+  return found;
+}
+
+/**
+ * Transport / socket lifecycle hooks (`server.onclose = () => …`,
+ * `{ onsessioninitialized: (id) => … }`) run on connection events, not on the
+ * request: the in-memory session bookkeeping inside them is not a request write.
+ */
+const LIFECYCLE_HOOK_RE = /^on(?:close|error|end|exit|abort|timeout|finish|drain|open|message|session\w*|connect\w*|disconnect\w*)$/i;
+
+function identifierName(node: unknown): string {
+  return isAstNode(node) && node.type === "Identifier" ? String(node["name"] ?? "") : "";
+}
+
+function isLifecycleHook(node: AstNode): boolean {
+  if (node.type === "AssignmentExpression") {
+    const left = node["left"];
+    return (
+      isFunctionLike(node["right"]) &&
+      isAstNode(left) &&
+      left.type === "MemberExpression" &&
+      LIFECYCLE_HOOK_RE.test(identifierName(left["property"]))
+    );
+  }
+  if (node.type === "ObjectMethod") return LIFECYCLE_HOOK_RE.test(identifierName(node["key"]));
+  if (node.type === "ObjectProperty") return isFunctionLike(node["value"]) && LIFECYCLE_HOOK_RE.test(identifierName(node["key"]));
+  return false;
+}
+
+function hasWriteOperation(
+  node: AstNode,
+  execAliases: ReadonlySet<string>,
+  memoryCollections: ReadonlySet<string> = EMPTY_SET,
+): boolean {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found) return false;
+    if (isLifecycleHook(child)) return false;
+    if (isWriteCall(child, execAliases, memoryCollections)) {
       found = true;
       return false;
     }
@@ -509,6 +597,7 @@ export const vdApp003UnauthApiRoute: Rule = {
       if (!ast) continue;
 
       const execAliases = collectExecAliases(ast);
+      const memoryCollections = collectMemoryCollections(ast);
       const svixVerifiedInFile = fileUsesSvixVerify(ast);
       const protectedRouters = collectFileRouterAuth(ast);
       const nextExternalAuth = nextMiddlewareAuth
@@ -587,7 +676,7 @@ export const vdApp003UnauthApiRoute: Rule = {
           if (
             fn &&
             !pagesHandlerSupportsOnlyGet(fn) &&
-            hasWriteOperation(fn, execAliases) &&
+            hasWriteOperation(fn, execAliases, memoryCollections) &&
             !hasAuthVerification(fn, svixVerifiedInFile)
           ) {
             const loc = getNodeLoc(fn);
@@ -633,7 +722,7 @@ export const vdApp003UnauthApiRoute: Rule = {
                 ? functionByName.get(arg["name"])
                 : undefined;
             if (!handlerFn) continue;
-            if (hasWriteOperation(handlerFn, execAliases) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
+            if (hasWriteOperation(handlerFn, execAliases, memoryCollections) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
               const loc = getNodeLoc(node);
               push(
                 {
@@ -654,7 +743,7 @@ export const vdApp003UnauthApiRoute: Rule = {
       });
 
       for (const entry of appRouterHandlers) {
-        if (hasWriteOperation(entry.fn, execAliases) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
+        if (hasWriteOperation(entry.fn, execAliases, memoryCollections) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
           const loc = getNodeLoc(entry.reportNode);
           push(
             {

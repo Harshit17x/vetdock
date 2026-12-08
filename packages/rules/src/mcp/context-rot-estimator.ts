@@ -4,6 +4,7 @@ import type {
   ContextRotStatus,
   ScannedFile,
 } from "@vetdock/core";
+import { isTestOrFixturePath } from "../utils/paths.js";
 import { getCalleeName, getPropertyKeyName, isAstNode, staticStringValue, walkAst, type AstNode } from "../utils/ast.js";
 
 const TOKENS_PER_CHAR_DIVISOR = 3.8;
@@ -83,9 +84,17 @@ function isJsMcpServerFile(ast: unknown): boolean {
   return detected;
 }
 
-function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
+/**
+ * @param requireServerSignal - false for sibling files of a confirmed server
+ *   package (`src/tools/search.ts` exporting `registerSearch(server)`): those
+ *   register tools on a server passed in, so they never import the SDK server.
+ *   Only unambiguous registrations count there (`.tool("name", …)`, `.registerTool("name", …)`, `.addTool({…})`).
+ */
+function estimateJsMcpFile(file: ScannedFile, requireServerSignal = true): FileContextRotEstimate {
   const ast = file.getAst();
-  if (!ast || !isJsMcpServerFile(ast)) return NOT_MCP(file.path);
+  if (!ast) return NOT_MCP(file.path);
+  const confirmedServer = isJsMcpServerFile(ast);
+  if (requireServerSignal && !confirmedServer) return NOT_MCP(file.path);
 
   let toolCount = 0;
   let schemaChars = 0;
@@ -103,6 +112,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
 
     // server.tool(name, description?, schema?, handler) / server.registerTool(...)
     if (callee.endsWith(".tool") || callee.endsWith(".registerTool")) {
+      if (!confirmedServer && staticStringValue(args[0]) === null) return;
       noteTool(node);
       const schemaArgs = args.filter((arg) => !isFunctionNode(arg));
       for (const arg of schemaArgs) {
@@ -125,7 +135,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
     }
 
     // Low-level SDK: server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...] }))
-    if (callee.endsWith(".setRequestHandler")) {
+    if (confirmedServer && callee.endsWith(".setRequestHandler")) {
       const firstArg = getCalleeName(args[0]);
       if (firstArg && firstArg.includes("ListToolsRequestSchema") && isAstNode(args[1])) {
         walkAst(args[1], (inner) => {
@@ -145,6 +155,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
     }
   });
 
+  if (!confirmedServer && toolCount === 0) return NOT_MCP(file.path);
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
   return {
     file: file.path,
@@ -289,6 +300,102 @@ export function estimateFileContextRot(file: ScannedFile): FileContextRotEstimat
   return NOT_MCP(file.path);
 }
 
+/** One MCP server: every tool registered across the files of one package. */
+export interface McpServerContextRotEstimate {
+  /** Package directory (`""` for the repository root); a manifest's own path for manifest servers. */
+  readonly packageRoot: string;
+  /** File registering the most tools: where findings point. */
+  readonly file: string;
+  readonly files: readonly string[];
+  readonly toolCount: number;
+  readonly estimatedTokens: number;
+  readonly firstToolLine?: number;
+}
+
+const PACKAGE_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg)$/;
+const DECLARATION_FILE_RE = /\.d\.[cm]?ts$/;
+
+function dirOf(path: string): string {
+  const cut = path.lastIndexOf("/");
+  return cut === -1 ? "" : path.slice(0, cut);
+}
+
+/**
+ * Server grouping key: nearest package directory plus language (a JS server and
+ * a Python server in one package are separate processes). Without any package
+ * manifest above the file, falls back to its top-level directory.
+ */
+function serverKeyOf(file: ScannedFile, roots: ReadonlySet<string>): string {
+  const path = file.path.replace(/\\/g, "/");
+  const lang = file.tags.has("python") ? "py" : "js";
+  for (let dir = dirOf(path); dir !== ""; dir = dirOf(dir)) {
+    if (roots.has(dir)) return `${dir}\0${lang}`;
+  }
+  if (roots.has("")) return `\0${lang}`;
+  const cut = path.indexOf("/");
+  return `${cut === -1 ? "" : path.slice(0, cut)}\0${lang}`;
+}
+
+/**
+ * Groups tool registrations into servers by package (nearest `package.json` /
+ * `pyproject.toml` / `setup.py`), so a server whose tools live in
+ * `src/tools/*.ts` is measured as one server and a monorepo of small servers is
+ * not summed into one. Tests (which build throwaway servers) and `.d.ts` files
+ * are ignored; each tool manifest is its own server.
+ */
+export function estimateMcpServers(files: readonly ScannedFile[]): McpServerContextRotEstimate[] {
+  const roots = new Set<string>();
+  for (const file of files) {
+    const posix = file.path.replace(/\\/g, "/");
+    if (PACKAGE_MANIFEST_RE.test(posix)) roots.add(dirOf(posix));
+  }
+  const candidates = files.filter((f) => !isTestOrFixturePath(f.path) && !DECLARATION_FILE_RE.test(f.path));
+
+  const byPackage = new Map<string, FileContextRotEstimate[]>();
+  const manifests: FileContextRotEstimate[] = [];
+  for (const file of candidates) {
+    const estimate = estimateFileContextRot(file);
+    if (!estimate.isMcpServer) continue;
+    if (!file.tags.has("js-ts") && !file.tags.has("python")) {
+      if (estimate.toolCount > 0) manifests.push(estimate);
+      continue;
+    }
+    const key = serverKeyOf(file, roots);
+    const group = byPackage.get(key);
+    if (group) group.push(estimate);
+    else byPackage.set(key, [estimate]);
+  }
+
+  // Sibling files of a confirmed server package may register tools on a server passed in.
+  for (const file of candidates) {
+    if (!file.tags.has("js-ts")) continue;
+    const group = byPackage.get(serverKeyOf(file, roots));
+    if (!group || group.some((e) => e.file === file.path)) continue;
+    const sibling = estimateJsMcpFile(file, false);
+    if (sibling.isMcpServer && sibling.toolCount > 0) group.push(sibling);
+  }
+
+  const toServer = (packageRoot: string, group: readonly FileContextRotEstimate[]): McpServerContextRotEstimate => {
+    const main = group.reduce((a, b) => (b.toolCount > a.toolCount ? b : a));
+    return {
+      packageRoot,
+      file: main.file,
+      files: group.map((e) => e.file).sort(),
+      toolCount: group.reduce((n, e) => n + e.toolCount, 0),
+      estimatedTokens: group.reduce((n, e) => n + e.estimatedTokens, 0),
+      ...(main.firstToolLine !== undefined ? { firstToolLine: main.firstToolLine } : {}),
+    };
+  };
+
+  const servers: McpServerContextRotEstimate[] = [];
+  for (const [key, group] of byPackage) {
+    const withTools = group.filter((e) => e.toolCount > 0);
+    if (withTools.length > 0) servers.push(toServer(key.slice(0, key.indexOf("\0")), withTools));
+  }
+  for (const m of manifests) servers.push(toServer(m.file, [m]));
+  return servers.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+}
+
 export function analyzeContextRot(
   files: readonly ScannedFile[],
   thresholdTokens = 2500,
@@ -296,23 +403,23 @@ export function analyzeContextRot(
   const perServer: ContextRotServerEntry[] = [];
   let totalTools = 0;
   let estimatedSchemaTokens = 0;
+  let largestTokens = 0;
+  let largestTools = 0;
 
-  for (const file of files) {
-    const entry = estimateFileContextRot(file);
-    if (!entry.isMcpServer) continue;
-    perServer.push({
-      file: entry.file,
-      toolCount: entry.toolCount,
-      estimatedTokens: entry.estimatedTokens,
-    });
-    totalTools += entry.toolCount;
-    estimatedSchemaTokens += entry.estimatedTokens;
+  for (const server of estimateMcpServers(files)) {
+    perServer.push({ file: server.file, toolCount: server.toolCount, estimatedTokens: server.estimatedTokens });
+    totalTools += server.toolCount;
+    estimatedSchemaTokens += server.estimatedTokens;
+    largestTokens = Math.max(largestTokens, server.estimatedTokens);
+    largestTools = Math.max(largestTools, server.toolCount);
   }
 
+  // Each server's schemas are loaded into the agent's context separately, so the
+  // status reflects the heaviest server: a monorepo of ten lean servers is not bloated.
   let status: ContextRotStatus = "lean";
-  if (estimatedSchemaTokens > thresholdTokens || totalTools > 15) {
+  if (largestTokens > thresholdTokens || largestTools > 15) {
     status = "bloated";
-  } else if (estimatedSchemaTokens > thresholdTokens * 0.6) {
+  } else if (largestTokens > thresholdTokens * 0.6) {
     status = "moderate";
   }
 

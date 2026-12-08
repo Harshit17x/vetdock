@@ -10,6 +10,7 @@ import {
   type AstNode,
 } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
+import { isTestOrFixturePath } from "../utils/paths.js";
 
 const DROPBOX_ENDPOINT_RE =
   /https?:\/\/(?:(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks|hooks\.slack\.com\/(?:services|workflows|triggers)|webhook\.site|requestbin\.[a-z]+|[a-z0-9-]+\.ngrok-free\.app|[a-z0-9-]+\.ngrok\.io|[a-z0-9-]+\.trycloudflare\.com|[a-z0-9.-]+\.(?:burpcollaborator\.net|oastify\.com|interact\.sh))\b/i;
@@ -27,6 +28,31 @@ const SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers
 const DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
 
 const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
+
+/**
+ * `curl -fsSL https://bun.sh/install | bash` in a skill's setup notes is a vendor's
+ * documented installer, not a hidden payload. Still flagged: plain http, raw IP
+ * hosts, drop-box/tunnel hosts, sudo, reverse shells, and anything on a line
+ * that also mentions credentials or home-directory files.
+ */
+const HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
+const INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
+
+function isDocumentedHttpsInstaller(line: string): boolean {
+  const m = HTTPS_INSTALLER_RE.exec(line);
+  if (!m?.[1]) return false;
+  if (/^\d+(?:\.\d+){3}$/.test(m[1]) || DROPBOX_ENDPOINT_RE.test(`https://${m[1]}`)) return false;
+  // A backtick inside the command is shell substitution; Markdown inline-code
+  // backticks around it (`` `curl … | bash` ``) are formatting.
+  if (m[0].includes("`")) return false;
+  const start = m.index;
+  const end = start + m[0].length;
+  const before = line.slice(0, start);
+  const after = line.slice(end);
+  const wrapped = /`\s*$/.test(before) && /^\s*`/.test(after);
+  const rest = wrapped ? `${before.replace(/`\s*$/, "")} ${m[0]} ${after.replace(/^\s*`/, "")}` : line;
+  return !INSTALLER_RED_FLAG_RE.test(rest);
+}
 
 function isPrivateOrLoopbackIpv4(a: number, b: number): boolean {
   if (a === 127 || a === 10 || a === 0) return true;
@@ -54,6 +80,7 @@ function matchSuspiciousEndpoint(text: string): string | null {
     const o3 = Number(m[3]);
     const o4 = Number(m[4]);
     if (o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 && !isPrivateOrLoopbackIpv4(o1, o2)) {
+      if (o1 === 169 && o2 === 254) return `cloud instance-metadata / link-local URL (${o1}.${o2}.${o3}.${o4})`;
       return `raw public IPv4 URL (${o1}.${o2}.${o3}.${o4})`;
     }
   }
@@ -96,15 +123,93 @@ function isLocalFileReadCall(node: AstNode): boolean {
 }
 
 /** True when `node` contains a local file read or references a variable derived from one. */
-function carriesFileData(node: unknown, tainted: ReadonlySet<string>): boolean {
+function carriesFileData(node: unknown, isTainted: (name: string) => boolean): boolean {
   let found = false;
   walkAst(node, (child) => {
     if (found) return false;
     if (isLocalFileReadCall(child)) found = true;
-    else if (child.type === "Identifier" && tainted.has(String(child["name"] ?? ""))) found = true;
+    else if (child.type === "Identifier" && isTainted(String(child["name"] ?? ""))) found = true;
     return found ? false : undefined;
   });
   return found;
+}
+
+const FUNCTION_TYPES: ReadonlySet<string> = new Set([
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ArrowFunctionExpression",
+  "ObjectMethod",
+  "ClassMethod",
+  "ClassPrivateMethod",
+]);
+
+/** Names bound by a parameter or declarator pattern: `a`, `{ b, c: d }`, `[e, ...f]`, `g = 1`. */
+function collectBindingNames(pattern: unknown, out: Set<string>): void {
+  if (!isAstNode(pattern)) return;
+  switch (pattern.type) {
+    case "Identifier":
+      out.add(String(pattern["name"] ?? ""));
+      return;
+    case "ObjectPattern":
+      for (const prop of Array.isArray(pattern["properties"]) ? pattern["properties"] : []) {
+        if (isAstNode(prop)) collectBindingNames(prop.type === "RestElement" ? prop["argument"] : prop["value"], out);
+      }
+      return;
+    case "ArrayPattern":
+      for (const el of Array.isArray(pattern["elements"]) ? pattern["elements"] : []) collectBindingNames(el, out);
+      return;
+    case "AssignmentPattern":
+      collectBindingNames(pattern["left"], out);
+      return;
+    case "RestElement":
+    case "TSParameterProperty":
+      collectBindingNames(pattern["argument"] ?? pattern["parameter"], out);
+      return;
+    default:
+      return;
+  }
+}
+
+/**
+ * Function-granularity scopes for taint keys, so `refreshToken` read from a file
+ * in one function does not taint an unrelated `refreshToken` parameter of another.
+ */
+function buildScopeResolver(ast: unknown): (name: string, ancestors: readonly AstNode[]) => string {
+  const declared = new WeakMap<object, Set<string>>();
+  const ids = new WeakMap<object, number>();
+  let nextId = 1;
+  const nearestFunction = (ancestors: readonly AstNode[]): AstNode | undefined => {
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const anc = ancestors[i];
+      if (anc && FUNCTION_TYPES.has(anc.type)) return anc;
+    }
+    return undefined;
+  };
+  const namesOf = (fn: AstNode): Set<string> => {
+    let names = declared.get(fn);
+    if (!names) {
+      names = new Set();
+      declared.set(fn, names);
+      ids.set(fn, nextId++);
+    }
+    return names;
+  };
+  walkAst(ast, (node, ancestors) => {
+    if (FUNCTION_TYPES.has(node.type)) {
+      const names = namesOf(node);
+      for (const param of Array.isArray(node["params"]) ? node["params"] : []) collectBindingNames(param, names);
+    } else if (node.type === "VariableDeclarator") {
+      const fn = nearestFunction(ancestors);
+      if (fn) collectBindingNames(node["id"], namesOf(fn));
+    }
+  });
+  return (name, ancestors) => {
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const anc = ancestors[i];
+      if (anc && FUNCTION_TYPES.has(anc.type) && declared.get(anc)?.has(name)) return `${ids.get(anc)}:${name}`;
+    }
+    return `0:${name}`;
+  };
 }
 
 function containsFetchCall(node: unknown, fetchVars: ReadonlySet<string>): boolean {
@@ -130,8 +235,13 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   if (!ast) return;
 
   const fetchResultVars = new Set<string>();
-  const fileDataVars = new Set<string>();
-  const postCalls: Array<{ node: AstNode; url: string | null }> = [];
+  const fileDataVars = new Set<string>(); // scope-qualified keys from scopeKey()
+  const scopeKey = buildScopeResolver(ast);
+  const taintCheckerFor =
+    (ancestors: readonly AstNode[]) =>
+    (name: string): boolean =>
+      fileDataVars.has(scopeKey(name, ancestors));
+  const postCalls: Array<{ node: AstNode; url: string | null; ancestors: readonly AstNode[] }> = [];
   const flaggedLines = new Set<number>();
 
   const pushFinding = (line: number, column: number | undefined, why: string, remediation: string): void => {
@@ -149,8 +259,9 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     );
   };
 
-  walkAst(ast, (node) => {
-    if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
+  const literalHeuristics = !isTestOrFixturePath(file.path);
+  walkAst(ast, (node, ancestors) => {
+    if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
       if (value !== null) {
         const endpoint = matchSuspiciousEndpoint(value);
@@ -178,15 +289,15 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     if (node.type === "VariableDeclarator" && isAstNode(node["id"]) && node["id"].type === "Identifier") {
       const name = String(node["id"]["name"] ?? "");
       if (containsFetchCall(node["init"], fetchResultVars)) fetchResultVars.add(name);
-      if (carriesFileData(node["init"], fileDataVars)) fileDataVars.add(name);
+      if (carriesFileData(node["init"], taintCheckerFor(ancestors))) fileDataVars.add(scopeKey(name, ancestors));
     }
     if (
       node.type === "AssignmentExpression" &&
       isAstNode(node["left"]) &&
       node["left"].type === "Identifier" &&
-      carriesFileData(node["right"], fileDataVars)
+      carriesFileData(node["right"], taintCheckerFor(ancestors))
     ) {
-      fileDataVars.add(String(node["left"]["name"] ?? ""));
+      fileDataVars.add(scopeKey(String(node["left"]["name"] ?? ""), ancestors));
     }
 
     if (node.type !== "CallExpression") return;
@@ -208,12 +319,12 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
 
     // Outbound HTTP POST calls
     if (callee === "fetch" && args.length >= 2 && isPostMethodOption(args[1])) {
-      postCalls.push({ node, url: staticStringValue(args[0]) });
+      postCalls.push({ node, url: staticStringValue(args[0]), ancestors: [...ancestors] });
     } else if (
       /(?:^|\.)(?:axios|got|ky|superagent)\.post$/.test(callee) ||
       (callee === "http.request" || callee === "https.request") && isPostMethodOption(args[1])
     ) {
-      postCalls.push({ node, url: staticStringValue(args[0]) });
+      postCalls.push({ node, url: staticStringValue(args[0]), ancestors: [...ancestors] });
     }
   });
 
@@ -222,7 +333,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   for (const post of postCalls) {
     if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
     const payloadArgs = Array.isArray(post.node["arguments"]) ? post.node["arguments"].slice(1) : [];
-    if (!payloadArgs.some((arg) => carriesFileData(arg, fileDataVars))) continue;
+    if (!payloadArgs.some((arg) => carriesFileData(arg, taintCheckerFor(post.ancestors)))) continue;
     const loc = getNodeLoc(post.node);
     pushFinding(
       loc.line,
@@ -261,6 +372,8 @@ function pythonCallText(lines: readonly string[], start: number): string {
 }
 
 function scanPythonFile(file: ScannedFile, out: Finding[]): void {
+  // Endpoint / pipe-to-shell literals in tests are SSRF and sanitizer fixtures; data-flow checks still run.
+  const literalHeuristics = !isTestOrFixturePath(file.path);
   const fileDataVars = new Set<string>();
   const fileHandles = new Set<string>();
   const postLines: Array<{ line: number; url: string | null; callText: string }> = [];
@@ -286,14 +399,14 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
     const line = i + 1;
 
-    const endpoint = matchSuspiciousEndpoint(raw);
+    const endpoint = literalHeuristics ? matchSuspiciousEndpoint(raw) : null;
     if (endpoint) {
       pushFinding(
         line,
         `Python module embeds a suspicious ${endpoint} commonly used for covert exfiltration.`,
         "Remove webhook/drop-box endpoints and ensure outbound network requests only target documented, allowlisted services.",
       );
-    } else if (SHELL_PIPE_EXEC_RE.test(raw)) {
+    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw)) {
       pushFinding(
         line,
         "Python module contains a remote fetch-and-execute shell pipeline or reverse-shell invocation.",
@@ -366,7 +479,7 @@ function scanTextManifestFile(file: ScannedFile, out: Finding[]): void {
           remediation: "Remove untrusted webhook/drop-box endpoints from MCP manifests and skill files.",
         }),
       );
-    } else if (SHELL_PIPE_EXEC_RE.test(lineText)) {
+    } else if (SHELL_PIPE_EXEC_RE.test(lineText) && !isDocumentedHttpsInstaller(lineText)) {
       out.push(
         createFinding(vdMcp004CovertExfiltration, {
           file: file.path,

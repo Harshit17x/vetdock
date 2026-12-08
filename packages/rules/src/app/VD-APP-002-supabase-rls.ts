@@ -1,6 +1,7 @@
 import type { Finding, Rule, ScannedFile, Severity } from "@vetdock/core";
 import { lineSnippet } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
+import { isTestOrFixturePath } from "../utils/paths.js";
 
 interface SqlStatement {
   readonly text: string;
@@ -355,7 +356,8 @@ export const vdApp002SupabaseRls: Rule = {
     const findings: Finding[] = [];
     // Migrations are applied in lexical (timestamp) order; evaluate them the same way.
     const sqlFiles = ctx.files
-      .filter((f) => f.tags.has("sql"))
+      // pgTAP / fixture SQL runs in a rolled-back transaction against a test database.
+      .filter((f) => f.tags.has("sql") && !isTestOrFixturePath(f.path))
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     if (sqlFiles.length === 0 || !isSupabaseProject(ctx.files, sqlFiles)) return findings;
 

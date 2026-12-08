@@ -7,7 +7,9 @@ import { vdApp005InjectionSinks } from "./app/VD-APP-005-injection-sinks.js";
 import {
   analyzeContextRot,
   estimateFileContextRot,
+  estimateMcpServers,
   type FileContextRotEstimate,
+  type McpServerContextRotEstimate,
 } from "./mcp/context-rot-estimator.js";
 import { vdMcp001HiddenPromptInjection } from "./mcp/VD-MCP-001-hidden-prompt-injection.js";
 import { vdMcp002ToolPoisoning } from "./mcp/VD-MCP-002-tool-poisoning.js";
@@ -30,8 +32,9 @@ export {
   vdMcp005ContextRotBloat,
   analyzeContextRot,
   estimateFileContextRot,
+  estimateMcpServers,
 };
-export type { FileContextRotEstimate };
+export type { FileContextRotEstimate, McpServerContextRotEstimate };
 
 export const APP_RULES: readonly Rule[] = Object.freeze([
   vdApp001ExposedSecrets,

@@ -37,6 +37,9 @@ const SANITIZER_NAMES = new Set([
   "htmlescape",
 ]);
 
+/** Shell-argument escapers: `shellEscape(x)`, `shellQuote(x)`, shell-quote's `quote([x])`, `escapeShellArg(x)`. */
+const SHELL_ESCAPE_CALL_RE = /(?:^|\.)(?:shell[-_]?escape|shell[-_]?quote|escape[-_]?shell[-_]?arg|shq|quote)$/i;
+
 /** Values a shell command may interpolate without being attacker-controlled. */
 const TRUSTED_COMMAND_IDENTIFIERS: ReadonlySet<string> = new Set(["__dirname", "__filename"]);
 const TRUSTED_COMMAND_MEMBERS: ReadonlySet<string> = new Set([
@@ -110,15 +113,18 @@ function collectFileContext(ast: unknown): {
   sanitizedVars: Set<string>;
   dynamicSqlVars: Set<string>;
   constStrings: Set<string>;
+  /** Variables initialised with `JSON.stringify(…)` (safe inside a JSON-LD script). */
+  jsonVars: Set<string>;
 } {
   const childProcessNamespaces = new Set<string>(["child_process", "childProcess"]);
   const execFunctions = new Set<string>(["execSync"]);
   const sanitizedVars = new Set<string>();
   const dynamicSqlVars = new Set<string>();
   const constStrings = new Set<string>();
+  const jsonVars = new Set<string>();
   let hasChildProcessExec = false;
 
-  walkAst(ast, (node) => {
+  walkAst(ast, (node, ancestors) => {
     if (node.type === "ImportDeclaration") {
       const src = staticStringValue(node["source"]);
       if (src === "child_process" || src === "node:child_process") {
@@ -187,12 +193,15 @@ function collectFileContext(ast: unknown): {
         if ((isInterpolatedTemplate(init) || isDynamicStringConcat(init)) && SQL_SHAPE_RE.test(staticSqlText(init))) {
           dynamicSqlVars.add(varName);
         }
-        if (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings)) constStrings.add(varName);
+        // Only `const`: a `let` string can be reassigned with request data later.
+        const isConst = ancestors[ancestors.length - 1]?.["kind"] === "const";
+        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))) constStrings.add(varName);
+        if (isJsonStringifyCall(init)) jsonVars.add(varName);
       }
     }
   });
 
-  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings };
+  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars };
 }
 
 /** Static strings, file-level constants, and process / path values a request cannot influence. */
@@ -212,6 +221,7 @@ function isTrustedCommandExpr(node: unknown, constStrings: ReadonlySet<string>, 
     case "CallExpression": {
       const callee = getCalleeName(node["callee"]);
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      if (callee !== null && SHELL_ESCAPE_CALL_RE.test(callee)) return true; // shellEscape(x), shellQuote(x), quote([x])
       return (
         callee !== null &&
         TRUSTED_COMMAND_CALLS.has(callee) &&
@@ -245,6 +255,12 @@ function isUnsafeSqlArgument(arg: unknown, dynamicSqlVars: ReadonlySet<string>, 
   return false;
 }
 
+function jsxElementName(opening: AstNode | undefined): string | null {
+  if (!opening || opening.type !== "JSXOpeningElement") return null;
+  const name = opening["name"];
+  return isAstNode(name) && name.type === "JSXIdentifier" && typeof name["name"] === "string" ? name["name"] : null;
+}
+
 /** `<script type="application/ld+json">` holds JSON data, not markup. */
 function isJsonLdScriptElement(opening: AstNode | undefined): boolean {
   if (!opening || opening.type !== "JSXOpeningElement") return false;
@@ -264,25 +280,42 @@ function isJsonStringifyCall(node: unknown): boolean {
   return isAstNode(node) && node.type === "CallExpression" && getCalleeName(node["callee"]) === "JSON.stringify";
 }
 
-function isSafeHtmlExpr(
-  node: unknown,
-  sanitizedVars: ReadonlySet<string>,
-  jsonLd: boolean,
-  depth = 0,
-): boolean {
+interface HtmlSafety {
+  readonly sanitizedVars: ReadonlySet<string>;
+  /** File-level constants built only from string literals (`const THEME_SCRIPT = \`…${DARK}…\``). */
+  readonly constStrings: ReadonlySet<string>;
+  readonly jsonVars: ReadonlySet<string>;
+}
+
+/** `INLINE_THEME_SCRIPT`: SCREAMING_SNAKE_CASE names are build-time constants by convention, often imported. */
+const CONSTANT_NAME_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+
+function isSafeHtmlExpr(node: unknown, safety: HtmlSafety, jsonLd: boolean, depth = 0): boolean {
   if (!isAstNode(node) || depth > 20) return false;
   if (staticStringValue(node) !== null || isSanitizerCall(node)) return true;
-  if (node.type === "Identifier") return sanitizedVars.has(String(node["name"] ?? ""));
+  if (node.type === "Identifier") {
+    const name = String(node["name"] ?? "");
+    return (
+      safety.sanitizedVars.has(name) ||
+      safety.constStrings.has(name) ||
+      CONSTANT_NAME_RE.test(name) ||
+      (jsonLd && safety.jsonVars.has(name))
+    );
+  }
+  if (node.type === "TemplateLiteral") {
+    const exprs = Array.isArray(node["expressions"]) ? node["expressions"] : [];
+    return exprs.every((e) => isAstNode(e) && e.type === "Identifier" && safety.constStrings.has(String(e["name"] ?? "")));
+  }
   if (node.type === "ConditionalExpression") {
     return (
-      isSafeHtmlExpr(node["consequent"], sanitizedVars, jsonLd, depth + 1) &&
-      isSafeHtmlExpr(node["alternate"], sanitizedVars, jsonLd, depth + 1)
+      isSafeHtmlExpr(node["consequent"], safety, jsonLd, depth + 1) &&
+      isSafeHtmlExpr(node["alternate"], safety, jsonLd, depth + 1)
     );
   }
   if (node.type === "LogicalExpression") {
     return (
-      isSafeHtmlExpr(node["left"], sanitizedVars, jsonLd, depth + 1) &&
-      isSafeHtmlExpr(node["right"], sanitizedVars, jsonLd, depth + 1)
+      isSafeHtmlExpr(node["left"], safety, jsonLd, depth + 1) &&
+      isSafeHtmlExpr(node["right"], safety, jsonLd, depth + 1)
     );
   }
   if (node.type === "CallExpression") {
@@ -318,7 +351,9 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
   const ast = file.getAst();
   if (!ast) return;
 
-  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings } = collectFileContext(ast);
+  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars } =
+    collectFileContext(ast);
+  const htmlSafety: HtmlSafety = { sanitizedVars, constStrings, jsonVars };
 
   walkAst(ast, (node, ancestors) => {
     if (node.type === "CallExpression") {
@@ -381,8 +416,11 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
         if (getPropertyKeyName(prop) !== "__html") continue;
 
         const htmlExpr = prop["value"];
-        const jsonLd = isJsonLdScriptElement(ancestors[ancestors.length - 1]);
-        if (isSafeHtmlExpr(htmlExpr, sanitizedVars, jsonLd)) continue;
+        const opening = ancestors[ancestors.length - 1];
+        // <style> content is CSS (e.g. shadcn/ui's chart theme variables), not an HTML/script sink.
+        if (jsxElementName(opening) === "style") continue;
+        const jsonLd = isJsonLdScriptElement(opening);
+        if (isSafeHtmlExpr(htmlExpr, htmlSafety, jsonLd)) continue;
 
         const loc = getNodeLoc(node);
         out.push(

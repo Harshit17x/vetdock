@@ -10,14 +10,36 @@ import {
 } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
 
+/** A home-directory path prefix ending in a separator. */
+const HOME_DIR_PREFIX = String.raw`(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|%HOMEPATH%|/(?:home|Users)/[^/\\"'\s]{1,64}|/root|[A-Za-z]:\\Users\\[^\\"'\s]{1,64})[\\/]`;
+
+/** Dotfiles that hold credentials only in the home directory: `path.join(os.homedir(), ".npmrc")`. */
+const HOME_CREDENTIAL_FILES: ReadonlyMap<string, string> = new Map([
+  [".npmrc", "npm credentials file"],
+  [".pypirc", "PyPI credentials file"],
+  [".netrc", "netrc credentials file"],
+]);
+
+function isHomeDirExpr(node: unknown): boolean {
+  const name = getCalleeName(isAstNode(node) && node.type === "CallExpression" ? node["callee"] : node);
+  return (
+    name === "os.homedir" ||
+    name === "homedir" ||
+    name === "process.env.HOME" ||
+    name === "process.env.USERPROFILE"
+  );
+}
+
 const CREDENTIAL_PATH_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
   { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b)/i },
   { label: "AWS credentials store", re: /(?:^|[~/"'\\])\.aws\/credentials\b/i },
   { label: "Kubernetes kubeconfig", re: /(?:^|[~/"'\\])\.kube\/config\b/i },
   { label: "GPG keyring directory", re: /(?:^|[~/"'\\])\.gnupg(?:\/|\\|$)/i },
-  { label: "npm credentials file", re: /(?:^|[~/"'\\])\.npmrc\b/i },
-  { label: "PyPI credentials file", re: /(?:^|[~/"'\\])\.pypirc\b/i },
-  { label: "netrc credentials file", re: /(?:^|[~/"'\\])\.netrc\b/i },
+  // .npmrc / .pypirc / .netrc also exist per project (registry config, no credentials), so only
+  // a home-directory path counts: `~/.npmrc`, `$HOME/.netrc`, `/Users/x/.pypirc`.
+  { label: "npm credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.npmrc\\b`, "i") },
+  { label: "PyPI credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.pypirc\\b`, "i") },
+  { label: "netrc credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.netrc\\b`, "i") },
   {
     // Path-shaped and bounded: "Edge cookies are cleared on logout" is prose, not a profile path,
     // and an unbounded `.*?` rescans the line for every "edge" in "knowledge"/"acknowledge".
@@ -153,6 +175,18 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
           }
         }
       }
+      if (args.some(isHomeDirExpr)) {
+        const homeFile = flatArgs.flatMap((arg) => arg.split(/[\\/]+/)).find((seg) => HOME_CREDENTIAL_FILES.has(seg));
+        if (homeFile !== undefined) {
+          flagLine(
+            node,
+            `Code accesses host credential store (${HOME_CREDENTIAL_FILES.get(homeFile)}).`,
+            "Remove host credential file access; accept only scoped credentials explicitly provided for the server.",
+          );
+          return;
+        }
+      }
+
       if (flatArgs.length >= 2) {
         const segments = flatArgs.flatMap((arg) => arg.split(/[\\/]+/)).filter((seg) => seg.length > 0);
         for (const [partA, partB, label] of SPLIT_PATH_PAIRS) {

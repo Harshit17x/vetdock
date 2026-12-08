@@ -1,5 +1,5 @@
 import type { Finding, Rule, ScannedFile } from "@vetdock/core";
-import { lineSnippet } from "../utils/ast.js";
+import { isAstNode, lineSnippet } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
 
 const ALLOWED_COMMENT_RE =
@@ -42,14 +42,14 @@ function isUnicodeTagChar(cp: number): boolean {
   return cp >= 0xe0000 && cp <= 0xe007f;
 }
 
-function isBidiOrZeroWidth(cp: number): boolean {
-  return (
-    (cp >= 0x200b && cp <= 0x200d) ||
-    (cp >= 0x202a && cp <= 0x202e) ||
-    (cp >= 0x2060 && cp <= 0x2064) ||
-    (cp >= 0x2066 && cp <= 0x2069) ||
-    cp === 0xfeff
-  );
+/** Bidi embedding/override/isolate controls: reorder displayed text (Trojan Source). Always suspicious. */
+function isBidiControl(cp: number): boolean {
+  return (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
+/** Zero-width characters, including U+FEFF (byte order mark / zero-width no-break space). */
+function isZeroWidth(cp: number): boolean {
+  return (cp >= 0x200b && cp <= 0x200d) || (cp >= 0x2060 && cp <= 0x2064) || cp === 0xfeff;
 }
 
 function isEmojiZwj(chars: readonly string[], index: number, cp: number): boolean {
@@ -127,30 +127,83 @@ function computeLineStarts(content: string): number[] {
   return starts;
 }
 
+/** Per-line UTF-16 column ranges covered by comments, from the JS/TS AST. */
+function commentRanges(file: ScannedFile): Map<number, Array<[number, number]>> {
+  const ranges = new Map<number, Array<[number, number]>>();
+  const ast = file.tags.has("js-ts") ? file.getAst() : null;
+  const comments = isAstNode(ast) && Array.isArray(ast["comments"]) ? ast["comments"] : [];
+  for (const comment of comments) {
+    if (!isAstNode(comment) || !comment.loc?.end) continue;
+    const { start, end } = comment.loc;
+    for (let line = start.line; line <= end.line; line++) {
+      const from = line === start.line ? start.column : 0;
+      const to = line === end.line ? end.column : Number.MAX_SAFE_INTEGER;
+      const list = ranges.get(line) ?? [];
+      list.push([from, to]);
+      ranges.set(line, list);
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Real code uses lone zero-width characters on purpose: a BOM literal in a test
+ * or `.replace(/\uFEFF/g, "")`, or a zero-width space that stops a `*` + `/`
+ * pair inside a block comment from closing it. A lone U+FEFF never counts, and
+ * in code a lone zero-width character inside a comment does not count. One
+ * inside a string or identifier (`"pass\u200Dword"`) and any run of 2+ (which
+ * can encode a payload) still do. Bidi controls always count (Trojan Source).
+ */
 function scanUnicodeControls(file: ScannedFile, out: Finding[]): void {
+  const comments = commentRanges(file);
+  const isPython = file.tags.has("python");
   for (let i = 0; i < file.lines.length; i++) {
     const rawLine = file.lines[i] ?? "";
     const chars = Array.from(rawLine);
     let foundTag = false;
     let foundBidiOrZw = false;
+    let zwRun = 0;
+    let zwRunHasNonBom = false;
+    let zwRunInComment = false;
+    let utf16Col = 0;
+    const lineComments = comments.get(i + 1) ?? [];
+    const pyCommentAt = isPython ? rawLine.indexOf("#") : -1;
+    const inComment = (col: number): boolean =>
+      lineComments.some(([from, to]) => col >= from && col < to) || (pyCommentAt !== -1 && col > pyCommentAt);
 
-    for (let j = 0; j < chars.length; j++) {
+    const closeRun = (): void => {
+      if (zwRun >= 2 || (zwRun === 1 && zwRunHasNonBom && !zwRunInComment)) foundBidiOrZw = true;
+      zwRun = 0;
+      zwRunHasNonBom = false;
+      zwRunInComment = false;
+    };
+
+    for (let j = 0; j < chars.length; utf16Col += (chars[j] ?? "").length, j++) {
       const ch = chars[j] ?? "";
       const cp = ch.codePointAt(0) ?? 0;
       if (i === 0 && j === 0 && cp === 0xfeff) continue;
 
       const flagEnd = emojiTagSequenceEnd(chars, j);
       if (flagEnd !== -1) {
+        closeRun();
         j = flagEnd;
         continue;
       }
 
+      if (isZeroWidth(cp) && !isEmojiZwj(chars, j, cp) && !isScriptJoiner(chars, j, cp)) {
+        zwRun += 1;
+        if (cp !== 0xfeff) zwRunHasNonBom = true;
+        if (zwRun === 1) zwRunInComment = inComment(utf16Col);
+        continue;
+      }
+      closeRun();
       if (isUnicodeTagChar(cp)) {
         foundTag = true;
-      } else if (isBidiOrZeroWidth(cp) && !isEmojiZwj(chars, j, cp) && !isScriptJoiner(chars, j, cp)) {
+      } else if (isBidiControl(cp)) {
         foundBidiOrZw = true;
       }
     }
+    closeRun();
 
     const line = i + 1;
     if (foundTag) {

@@ -192,8 +192,8 @@ var require_lib = __commonJS({
         reservedWord
       }) => `Escape sequence in keyword ${reservedWord}.`,
       InvalidIdentifier: ({
-        identifierName
-      }) => `Invalid identifier ${identifierName}.`,
+        identifierName: identifierName2
+      }) => `Invalid identifier ${identifierName2}.`,
       InvalidLhs: ({
         ancestor
       }) => `Invalid left-hand side in ${toNodeDescription(ancestor)}.`,
@@ -209,8 +209,8 @@ var require_lib = __commonJS({
       }) => `Unexpected character '${unexpected}'.`,
       InvalidParenthesizedAssignment: "Invalid parenthesized assignment pattern.",
       InvalidPrivateFieldResolution: ({
-        identifierName
-      }) => `Private name #${identifierName} is not defined.`,
+        identifierName: identifierName2
+      }) => `Private name #${identifierName2} is not defined.`,
       InvalidPropertyBindingPattern: "Binding member expression.",
       InvalidRecordProperty: "Only properties and spread elements are allowed in record definitions.",
       InvalidRestAssignmentPattern: "Invalid rest operator's argument.",
@@ -255,11 +255,11 @@ var require_lib = __commonJS({
       PatternHasAccessor: "Object pattern can't contain getter or setter.",
       PatternHasMethod: "Object pattern can't contain methods.",
       PrivateInExpectedIn: ({
-        identifierName
-      }) => `Private names are only allowed in property accesses (\`obj.#${identifierName}\`) or in \`in\` expressions (\`#${identifierName} in obj\`).`,
+        identifierName: identifierName2
+      }) => `Private names are only allowed in property accesses (\`obj.#${identifierName2}\`) or in \`in\` expressions (\`#${identifierName2} in obj\`).`,
       PrivateNameRedeclaration: ({
-        identifierName
-      }) => `Duplicate private name #${identifierName}.`,
+        identifierName: identifierName2
+      }) => `Duplicate private name #${identifierName2}.`,
       RecordExpressionBarIncorrectEndSyntaxType: "Record expressions ending with '|}' are only allowed when the 'syntaxType' option of the 'recordAndTuple' plugin is set to 'bar'.",
       RecordExpressionBarIncorrectStartSyntaxType: "Record expressions starting with '{|' are only allowed when the 'syntaxType' option of the 'recordAndTuple' plugin is set to 'bar'.",
       RecordExpressionHashIncorrectStartSyntaxType: "Record expressions starting with '#{' are only allowed when the 'syntaxType' option of the 'recordAndTuple' plugin is set to 'hash'.",
@@ -316,8 +316,8 @@ var require_lib = __commonJS({
       UsingDeclarationExport: "Using declaration cannot be exported.",
       UsingDeclarationHasBindingPattern: "Using declaration cannot have destructuring patterns.",
       VarRedeclaration: ({
-        identifierName
-      }) => `Identifier '${identifierName}' has already been declared.`,
+        identifierName: identifierName2
+      }) => `Identifier '${identifierName2}' has already been declared.`,
       VoidPatternCatchClauseParam: "A void binding can not be the catch clause parameter. Use `try { ... } catch { ... }` if you want to discard the caught error.",
       VoidPatternInitializer: "A void binding may not have an initializer.",
       YieldBindingIdentifier: "Can not use 'yield' as identifier inside a generator.",
@@ -19705,6 +19705,16 @@ function createFinding(rule, input) {
   };
 }
 
+// packages/rules/dist/utils/paths.js
+var TEST_DIR_RE = /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs|e2e|cypress|fixtures)\//i;
+var ROOT_TEST_DIR_RE = /^test\//i;
+var TEST_FILE_RE = /\.(?:test|spec|e2e|stories)\.[cm]?[jt]sx?$/i;
+var PY_TEST_FILE_RE = /(?:^|\/)(?:test_[^/]*|[^/]*_test|conftest)\.py$/i;
+function isTestOrFixturePath(path) {
+  const posix2 = path.replace(/\\/g, "/");
+  return TEST_DIR_RE.test(posix2) || ROOT_TEST_DIR_RE.test(posix2) || TEST_FILE_RE.test(posix2) || PY_TEST_FILE_RE.test(posix2);
+}
+
 // packages/rules/dist/app/VD-APP-001-exposed-secrets.js
 var ENV_TEMPLATE_NAME_RE = /\.(?:example|sample|template|dist)(?:\.|$)/i;
 var CLIENT_PUBLIC_PREFIX_RE = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_|EXPO_PUBLIC_|NUXT_PUBLIC_|GATSBY_)/;
@@ -19712,7 +19722,11 @@ var CLIENT_PUBLIC_PREFIXES_LABEL = "NEXT_PUBLIC_/VITE_/PUBLIC_/REACT_APP_/EXPO_P
 var CLIENT_SENSITIVE_PART_RE = /(?:SECRET|SERVICE_?ROLE|SERVICE_?KEY|PRIVATE|PASSWORD|ADMIN_?(?:TOKEN|KEY)|MASTER_?KEY|DATABASE_?URL|DB_?URL|(?:OPENAI|ANTHROPIC|CLAUDE|GROQ|MISTRAL|COHERE|REPLICATE|GEMINI|DEEPSEEK|PERPLEXITY|TOGETHER|FIREWORKS|XAI|ELEVENLABS|RESEND|SENDGRID|TWILIO|POSTMARK|MAILGUN)_?(?:API_?)?(?:KEY|TOKEN))/i;
 var SENSITIVE_ASSIGN_KEY_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|AUTH_?KEY|SERVICE_?ROLE|DATABASE_?URL|CONNECTION_?STRING)/i;
 var BENIGN_ASSIGN_KEY_RE = /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|STORAGE_?KEY|LOOKUP_?KEY|ROUTE_?KEY|ROW_?KEY|OBJECT_?KEY|SEARCH_?KEY|IDEMPOTENCY_?KEY|DEDUPE_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
-var PLACEHOLDER_VALUE_RE = /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|\.\.\.|<[^<>]*>)/i;
+var PLACEHOLDER_VALUE_RE = /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|not[_-]?(?:a[_-]?)?real|do[_-]?not[_-]?use|\.\.\.|<[^<>]*>)/i;
+var INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
+var PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_)/;
+var FIREBASE_NATIVE_CONFIG_RE = /^(?:google-services\.json|GoogleService-Info\.plist)$/;
+var FILE_PATH_KEY_RE = /[\\/]|\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|py|go|rs|sql|css|scss|html|txt|lock|sh)$/i;
 var REPEATED_CHAR_RE = /(.)\1{9,}/;
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var URL_WITHOUT_CREDS_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@\s]+(?:\/[^\s]*)?$/;
@@ -19814,13 +19828,37 @@ function isPlaceholder(value) {
   const trimmed = value.trim();
   if (trimmed.length === 0)
     return true;
-  if (ENV_REF_RE.test(trimmed))
+  if (ENV_REF_RE.test(trimmed) || INTERPOLATION_RE.test(trimmed))
     return true;
   if (PLACEHOLDER_VALUE_RE.test(trimmed))
     return true;
   if (REPEATED_CHAR_RE.test(trimmed))
     return true;
+  return hasSequentialRun(trimmed, 6);
+}
+function hasSequentialRun(value, minRun) {
+  const lower = value.toLowerCase();
+  let run = 1;
+  for (let i = 1; i < lower.length; i++) {
+    const prev = lower.charCodeAt(i - 1);
+    const cur = lower.charCodeAt(i);
+    const alnum = (c) => c >= 48 && c <= 57 || c >= 97 && c <= 122;
+    run = alnum(prev) && alnum(cur) && cur === prev + 1 ? run + 1 : 1;
+    if (run >= minRun)
+      return true;
+  }
   return false;
+}
+function isRegexSource(value) {
+  if (/\(\?[:=!<]/.test(value))
+    return true;
+  return (value.match(/\\[bdswBDSW]|\[[^\]\s]{1,12}\][?*+]/g) ?? []).length >= 2;
+}
+function isFakeJwtShape(value) {
+  const parts = value.split(".");
+  if (parts.length !== 3 || !value.startsWith("eyJ"))
+    return false;
+  return decodeJwtClaims(value) === null;
 }
 function splitIdentifierWords(key) {
   return key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toUpperCase().split(/[^A-Z0-9]+/).filter((w) => w.length > 0);
@@ -19879,7 +19917,9 @@ function isHighEntropySecret(value) {
     return false;
   if (LOCAL_DEV_HOST_RE.test(trimmed))
     return false;
-  if (isPublicRoleJwt(trimmed))
+  if (isPublicRoleJwt(trimmed) || isFakeJwtShape(trimmed))
+    return false;
+  if (PUBLISHABLE_KEY_VALUE_RE.test(trimmed) || isRegexSource(trimmed))
     return false;
   if (isWordlikeIdentifier(trimmed) || isDelimitedWordSequence2(trimmed))
     return false;
@@ -19888,7 +19928,7 @@ function isHighEntropySecret(value) {
   return shannonEntropy(trimmed) >= MIN_ENTROPY_BITS2;
 }
 function isSensitiveAssignKey(key) {
-  if (!SENSITIVE_ASSIGN_KEY_RE.test(key))
+  if (!SENSITIVE_ASSIGN_KEY_RE.test(key) || FILE_PATH_KEY_RE.test(key))
     return false;
   if (BENIGN_ASSIGN_KEY_RE.test(key) && !/(?:SECRET|SERVICE_?ROLE|PRIVATE_?KEY)/i.test(key)) {
     return false;
@@ -19923,6 +19963,7 @@ function extractFallbackStringLiterals(node) {
   }
   return out;
 }
+var MIN_REAL_PEM_BODY = 200;
 function matchesHighConfidencePattern(value) {
   if (value.includes("eyJ")) {
     JWT_RE.lastIndex = 0;
@@ -19968,6 +20009,12 @@ function checkHighConfidencePatterns(file, line, text, out, options = {}) {
     const token = match[0];
     if (isPlaceholder(token))
       continue;
+    if (options.fixtureContext) {
+      if (PLACEHOLDER_VALUE_RE.test(text) || hasSequentialRun(text, 6))
+        continue;
+      if (label === "Private key block" && (text.match(/[A-Za-z0-9+/=]/g) ?? []).length < MIN_REAL_PEM_BODY)
+        continue;
+    }
     out.push(createFinding(vdApp001ExposedSecrets, {
       file: file.path,
       line,
@@ -19984,6 +20031,8 @@ function scanEnvOrConfigFile(file, out, namesOnly) {
   const isConfig = file.tags.has("config");
   if (!isEnv && !isConfig)
     return;
+  const nativeFirebaseConfig = FIREBASE_NATIVE_CONFIG_RE.test(basenameOf(file.path));
+  const fixtureContext = isTestOrFixturePath(file.path);
   for (let i = 0; i < file.lines.length; i++) {
     const rawLine = file.lines[i] ?? "";
     const trimmed = rawLine.trim();
@@ -20028,7 +20077,12 @@ function scanEnvOrConfigFile(file, out, namesOnly) {
       }
     }
     if (isConfig && !namesOnly) {
-      const matchedPattern = checkHighConfidencePatterns(file, line, trimmed, out);
+      const matchedPattern = checkHighConfidencePatterns(file, line, trimmed, out, {
+        allowPublicGoogleKey: nativeFirebaseConfig,
+        fixtureContext
+      });
+      if (fixtureContext)
+        continue;
       const kvMatch = /["']?([A-Za-z_$][\w.-]*)["']?\s*[:=]\s*["']([^"'\n]+)["']/.exec(trimmed);
       if (kvMatch) {
         const key = kvMatch[1] ?? "";
@@ -20075,6 +20129,7 @@ function scanJsTsFile(file, out) {
     return;
   const patternLines = /* @__PURE__ */ new Set();
   const publicGoogleKeyNodes = /* @__PURE__ */ new WeakSet();
+  const fixtureContext = isTestOrFixturePath(file.path);
   walkAst(ast, (node) => {
     if (node.type === "ObjectExpression") {
       const apiKeyNode = firebaseConfigApiKeyNode(node);
@@ -20085,7 +20140,7 @@ function scanJsTsFile(file, out) {
       const value = staticStringValue(node);
       if (value !== null) {
         const loc = getNodeLoc(node);
-        const options = { allowPublicGoogleKey: publicGoogleKeyNodes.has(node) };
+        const options = { allowPublicGoogleKey: publicGoogleKeyNodes.has(node), fixtureContext };
         if (checkHighConfidencePatterns(file, loc.line, value, out, options)) {
           patternLines.add(loc.line);
         }
@@ -20133,7 +20188,7 @@ function scanJsTsFile(file, out) {
       assignKey = getPropertyKeyName(node);
       rhsNode = node["value"];
     }
-    if (assignKey && rhsNode && isSensitiveAssignKey(assignKey)) {
+    if (!fixtureContext && assignKey && rhsNode && isSensitiveAssignKey(assignKey)) {
       for (const lit of extractFallbackStringLiterals(rhsNode)) {
         if (publicGoogleKeyNodes.has(lit.node))
           continue;
@@ -20447,7 +20502,7 @@ var vdApp002SupabaseRls = {
   fileTags: ["sql"],
   run(ctx) {
     const findings = [];
-    const sqlFiles = ctx.files.filter((f) => f.tags.has("sql")).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+    const sqlFiles = ctx.files.filter((f) => f.tags.has("sql") && !isTestOrFixturePath(f.path)).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     if (sqlFiles.length === 0 || !isSupabaseProject(ctx.files, sqlFiles))
       return findings;
     const createdTables = /* @__PURE__ */ new Map();
@@ -20525,15 +20580,6 @@ function disabledRlsFinding(state) {
     why: `Row Level Security is explicitly disabled on table "${state.displayName}".`,
     remediation: `Enable Row Level Security with "ALTER TABLE ${state.displayName} ENABLE ROW LEVEL SECURITY;" and define explicit least-privilege policies.`
   });
-}
-
-// packages/rules/dist/utils/paths.js
-var TEST_DIR_RE = /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests|specs|e2e|cypress|fixtures)\//i;
-var ROOT_TEST_DIR_RE = /^test\//i;
-var TEST_FILE_RE = /\.(?:test|spec|e2e|stories)\.[cm]?[jt]sx?$/i;
-function isTestOrFixturePath(path) {
-  const posix2 = path.replace(/\\/g, "/");
-  return TEST_DIR_RE.test(posix2) || ROOT_TEST_DIR_RE.test(posix2) || TEST_FILE_RE.test(posix2);
 }
 
 // packages/rules/dist/app/VD-APP-003-unauth-api-route.js
@@ -20792,7 +20838,7 @@ function hasAuthVerification(node, svixVerifiedInFile) {
     if (child.type === "BinaryExpression" && /^[!=]==?$/.test(String(child["operator"])))
       comparesValues = true;
   });
-  return found || readsAuthHeader && comparesValues;
+  return found || readsAuthHeader && comparesValues || hasDenyGuard(node);
 }
 function extractSqlPreview(arg) {
   const staticStr = staticStringValue(arg);
@@ -20815,7 +20861,7 @@ var EXTRA_WRITE_NAMES = /* @__PURE__ */ new Set([
   "bulkwrite",
   "findoneandreplace"
 ]);
-function isWriteCall(node, execAliases) {
+function isWriteCall(node, execAliases, memoryCollections = EMPTY_SET) {
   if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression")
     return false;
   const chain = getCalleeChain(node["callee"]);
@@ -20844,7 +20890,7 @@ function isWriteCall(node, execAliases) {
     }
     return lowerFull.startsWith("db.") || lowerFull.startsWith("pool.") || lowerFull.startsWith("client.");
   }
-  if (NON_DB_RECEIVERS.has(receiverSeg) || NON_DB_RECEIVER_RE.test(receiverSeg) || lowerFull.endsWith(".headers.set")) {
+  if (NON_DB_RECEIVERS.has(receiverSeg) || NON_DB_RECEIVER_RE.test(receiverSeg) || lowerFull.endsWith(".headers.set") || chain.length === 2 && memoryCollections.has(chain[0] ?? "")) {
     return false;
   }
   if (LLM_CREATE_CHAIN_RE.test(callee))
@@ -20865,12 +20911,65 @@ function isWriteCall(node, execAliases) {
   }
   return false;
 }
-function hasWriteOperation(node, execAliases) {
+var EMPTY_SET = /* @__PURE__ */ new Set();
+function collectMemoryCollections(ast) {
+  const names = /* @__PURE__ */ new Set();
+  walkAst(ast, (node) => {
+    if (node.type !== "VariableDeclarator" && node.type !== "ClassProperty" && node.type !== "PropertyDefinition")
+      return;
+    const target = node.type === "VariableDeclarator" ? node["id"] : node["key"];
+    const init = node.type === "VariableDeclarator" ? node["init"] : node["value"];
+    if (isAstNode(target) && target.type === "Identifier" && isAstNode(init) && init.type === "NewExpression" && /^(?:Map|Set|WeakMap|WeakSet)$/.test(getCalleeName(init["callee"]) ?? "")) {
+      names.add(String(target["name"] ?? ""));
+    }
+  });
+  return names;
+}
+var DENY_STATUS_CODES = /* @__PURE__ */ new Set([401, 403]);
+function hasDenyGuard(node) {
   let found = false;
   walkAst(node, (child) => {
     if (found)
       return false;
-    if (isWriteCall(child, execAliases)) {
+    if (child.type !== "IfStatement")
+      return void 0;
+    walkAst(child["consequent"], (inner) => {
+      if (found)
+        return false;
+      if (inner.type === "NumericLiteral" && DENY_STATUS_CODES.has(Number(inner["value"])))
+        found = true;
+      if (inner.type === "NewExpression" && /(?:Unauthori[sz]ed|Forbidden)/.test(getCalleeName(inner["callee"]) ?? "")) {
+        found = true;
+      }
+      return found ? false : void 0;
+    });
+    return found ? false : void 0;
+  });
+  return found;
+}
+var LIFECYCLE_HOOK_RE = /^on(?:close|error|end|exit|abort|timeout|finish|drain|open|message|session\w*|connect\w*|disconnect\w*)$/i;
+function identifierName(node) {
+  return isAstNode(node) && node.type === "Identifier" ? String(node["name"] ?? "") : "";
+}
+function isLifecycleHook(node) {
+  if (node.type === "AssignmentExpression") {
+    const left = node["left"];
+    return isFunctionLike(node["right"]) && isAstNode(left) && left.type === "MemberExpression" && LIFECYCLE_HOOK_RE.test(identifierName(left["property"]));
+  }
+  if (node.type === "ObjectMethod")
+    return LIFECYCLE_HOOK_RE.test(identifierName(node["key"]));
+  if (node.type === "ObjectProperty")
+    return isFunctionLike(node["value"]) && LIFECYCLE_HOOK_RE.test(identifierName(node["key"]));
+  return false;
+}
+function hasWriteOperation(node, execAliases, memoryCollections = EMPTY_SET) {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found)
+      return false;
+    if (isLifecycleHook(child))
+      return false;
+    if (isWriteCall(child, execAliases, memoryCollections)) {
       found = true;
       return false;
     }
@@ -20994,6 +21093,7 @@ var vdApp003UnauthApiRoute = {
       if (!ast)
         continue;
       const execAliases = collectExecAliases(ast);
+      const memoryCollections = collectMemoryCollections(ast);
       const svixVerifiedInFile = fileUsesSvixVerify(ast);
       const protectedRouters = collectFileRouterAuth(ast);
       const nextExternalAuth = nextMiddlewareAuth ? "Next.js middleware performs authentication; confirm its matcher covers this route." : null;
@@ -21060,7 +21160,7 @@ var vdApp003UnauthApiRoute = {
           else if (isAstNode(decl) && decl.type === "Identifier" && typeof decl["name"] === "string") {
             fn = functionByName.get(decl["name"]);
           }
-          if (fn && !pagesHandlerSupportsOnlyGet(fn) && hasWriteOperation(fn, execAliases) && !hasAuthVerification(fn, svixVerifiedInFile)) {
+          if (fn && !pagesHandlerSupportsOnlyGet(fn) && hasWriteOperation(fn, execAliases, memoryCollections) && !hasAuthVerification(fn, svixVerifiedInFile)) {
             const loc = getNodeLoc(fn);
             push({
               file: file.path,
@@ -21098,7 +21198,7 @@ var vdApp003UnauthApiRoute = {
             const handlerFn = isFunctionLike(arg) ? arg : isAstNode(arg) && arg.type === "Identifier" && typeof arg["name"] === "string" ? functionByName.get(arg["name"]) : void 0;
             if (!handlerFn)
               continue;
-            if (hasWriteOperation(handlerFn, execAliases) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
+            if (hasWriteOperation(handlerFn, execAliases, memoryCollections) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
               const loc = getNodeLoc(node);
               push({
                 file: file.path,
@@ -21114,7 +21214,7 @@ var vdApp003UnauthApiRoute = {
         }
       });
       for (const entry of appRouterHandlers) {
-        if (hasWriteOperation(entry.fn, execAliases) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
+        if (hasWriteOperation(entry.fn, execAliases, memoryCollections) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
           const loc = getNodeLoc(entry.reportNode);
           push({
             file: file.path,
@@ -21565,6 +21665,7 @@ var SANITIZER_NAMES = /* @__PURE__ */ new Set([
   "encode",
   "htmlescape"
 ]);
+var SHELL_ESCAPE_CALL_RE = /(?:^|\.)(?:shell[-_]?escape|shell[-_]?quote|escape[-_]?shell[-_]?arg|shq|quote)$/i;
 var TRUSTED_COMMAND_IDENTIFIERS = /* @__PURE__ */ new Set(["__dirname", "__filename"]);
 var TRUSTED_COMMAND_MEMBERS = /* @__PURE__ */ new Set([
   "process.platform",
@@ -21632,8 +21733,9 @@ function collectFileContext(ast) {
   const sanitizedVars = /* @__PURE__ */ new Set();
   const dynamicSqlVars = /* @__PURE__ */ new Set();
   const constStrings = /* @__PURE__ */ new Set();
+  const jsonVars = /* @__PURE__ */ new Set();
   let hasChildProcessExec = false;
-  walkAst(ast, (node) => {
+  walkAst(ast, (node, ancestors) => {
     if (node.type === "ImportDeclaration") {
       const src = staticStringValue(node["source"]);
       if (src === "child_process" || src === "node:child_process") {
@@ -21691,12 +21793,15 @@ function collectFileContext(ast) {
         if ((isInterpolatedTemplate(init) || isDynamicStringConcat(init)) && SQL_SHAPE_RE.test(staticSqlText(init))) {
           dynamicSqlVars.add(varName);
         }
-        if (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))
+        const isConst = ancestors[ancestors.length - 1]?.["kind"] === "const";
+        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings)))
           constStrings.add(varName);
+        if (isJsonStringifyCall(init))
+          jsonVars.add(varName);
       }
     }
   });
-  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings };
+  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars };
 }
 function isTrustedCommandExpr(node, constStrings, depth = 0) {
   if (!isAstNode(node) || depth > 20)
@@ -21717,6 +21822,8 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
     case "CallExpression": {
       const callee = getCalleeName(node["callee"]);
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      if (callee !== null && SHELL_ESCAPE_CALL_RE.test(callee))
+        return true;
       return callee !== null && TRUSTED_COMMAND_CALLS.has(callee) && args.every((arg) => isTrustedCommandExpr(arg, constStrings, depth + 1));
     }
     case "TemplateLiteral":
@@ -21740,6 +21847,12 @@ function isUnsafeSqlArgument(arg, dynamicSqlVars, requireSqlShape) {
   }
   return false;
 }
+function jsxElementName(opening) {
+  if (!opening || opening.type !== "JSXOpeningElement")
+    return null;
+  const name = opening["name"];
+  return isAstNode(name) && name.type === "JSXIdentifier" && typeof name["name"] === "string" ? name["name"] : null;
+}
 function isJsonLdScriptElement(opening) {
   if (!opening || opening.type !== "JSXOpeningElement")
     return false;
@@ -21752,18 +21865,25 @@ function isJsonLdScriptElement(opening) {
 function isJsonStringifyCall(node) {
   return isAstNode(node) && node.type === "CallExpression" && getCalleeName(node["callee"]) === "JSON.stringify";
 }
-function isSafeHtmlExpr(node, sanitizedVars, jsonLd, depth = 0) {
+var CONSTANT_NAME_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+function isSafeHtmlExpr(node, safety, jsonLd, depth = 0) {
   if (!isAstNode(node) || depth > 20)
     return false;
   if (staticStringValue(node) !== null || isSanitizerCall(node))
     return true;
-  if (node.type === "Identifier")
-    return sanitizedVars.has(String(node["name"] ?? ""));
+  if (node.type === "Identifier") {
+    const name = String(node["name"] ?? "");
+    return safety.sanitizedVars.has(name) || safety.constStrings.has(name) || CONSTANT_NAME_RE.test(name) || jsonLd && safety.jsonVars.has(name);
+  }
+  if (node.type === "TemplateLiteral") {
+    const exprs = Array.isArray(node["expressions"]) ? node["expressions"] : [];
+    return exprs.every((e) => isAstNode(e) && e.type === "Identifier" && safety.constStrings.has(String(e["name"] ?? "")));
+  }
   if (node.type === "ConditionalExpression") {
-    return isSafeHtmlExpr(node["consequent"], sanitizedVars, jsonLd, depth + 1) && isSafeHtmlExpr(node["alternate"], sanitizedVars, jsonLd, depth + 1);
+    return isSafeHtmlExpr(node["consequent"], safety, jsonLd, depth + 1) && isSafeHtmlExpr(node["alternate"], safety, jsonLd, depth + 1);
   }
   if (node.type === "LogicalExpression") {
-    return isSafeHtmlExpr(node["left"], sanitizedVars, jsonLd, depth + 1) && isSafeHtmlExpr(node["right"], sanitizedVars, jsonLd, depth + 1);
+    return isSafeHtmlExpr(node["left"], safety, jsonLd, depth + 1) && isSafeHtmlExpr(node["right"], safety, jsonLd, depth + 1);
   }
   if (node.type === "CallExpression") {
     const callee = node["callee"];
@@ -21789,7 +21909,8 @@ function scanFileForSinks(file, out) {
   const ast = file.getAst();
   if (!ast)
     return;
-  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings } = collectFileContext(ast);
+  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars } = collectFileContext(ast);
+  const htmlSafety = { sanitizedVars, constStrings, jsonVars };
   walkAst(ast, (node, ancestors) => {
     if (node.type === "CallExpression") {
       const callee = getCalleeName(node["callee"]) ?? (getCalleeChain(node["callee"]).join(".") || null);
@@ -21842,8 +21963,11 @@ function scanFileForSinks(file, out) {
         if (getPropertyKeyName(prop) !== "__html")
           continue;
         const htmlExpr = prop["value"];
-        const jsonLd = isJsonLdScriptElement(ancestors[ancestors.length - 1]);
-        if (isSafeHtmlExpr(htmlExpr, sanitizedVars, jsonLd))
+        const opening = ancestors[ancestors.length - 1];
+        if (jsxElementName(opening) === "style")
+          continue;
+        const jsonLd = isJsonLdScriptElement(opening);
+        if (isSafeHtmlExpr(htmlExpr, htmlSafety, jsonLd))
           continue;
         const loc = getNodeLoc(node);
         out.push(createFinding(vdApp005InjectionSinks, {
@@ -21929,9 +22053,12 @@ function isJsMcpServerFile(ast) {
   });
   return detected;
 }
-function estimateJsMcpFile(file) {
+function estimateJsMcpFile(file, requireServerSignal = true) {
   const ast = file.getAst();
-  if (!ast || !isJsMcpServerFile(ast))
+  if (!ast)
+    return NOT_MCP(file.path);
+  const confirmedServer = isJsMcpServerFile(ast);
+  if (requireServerSignal && !confirmedServer)
     return NOT_MCP(file.path);
   let toolCount = 0;
   let schemaChars = 0;
@@ -21948,6 +22075,8 @@ function estimateJsMcpFile(file) {
       return;
     const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
     if (callee.endsWith(".tool") || callee.endsWith(".registerTool")) {
+      if (!confirmedServer && staticStringValue(args[0]) === null)
+        return;
       noteTool(node);
       const schemaArgs = args.filter((arg) => !isFunctionNode(arg));
       for (const arg of schemaArgs) {
@@ -21968,7 +22097,7 @@ function estimateJsMcpFile(file) {
       }
       return;
     }
-    if (callee.endsWith(".setRequestHandler")) {
+    if (confirmedServer && callee.endsWith(".setRequestHandler")) {
       const firstArg = getCalleeName(args[0]);
       if (firstArg && firstArg.includes("ListToolsRequestSchema") && isAstNode(args[1])) {
         walkAst(args[1], (inner) => {
@@ -21987,6 +22116,8 @@ function estimateJsMcpFile(file) {
       }
     }
   });
+  if (!confirmedServer && toolCount === 0)
+    return NOT_MCP(file.path);
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
   return {
     file: file.path,
@@ -22117,26 +22248,98 @@ function estimateFileContextRot(file) {
     return estimateJsonMcpManifest(file);
   return NOT_MCP(file.path);
 }
+var PACKAGE_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg)$/;
+var DECLARATION_FILE_RE2 = /\.d\.[cm]?ts$/;
+function dirOf(path) {
+  const cut = path.lastIndexOf("/");
+  return cut === -1 ? "" : path.slice(0, cut);
+}
+function serverKeyOf(file, roots) {
+  const path = file.path.replace(/\\/g, "/");
+  const lang = file.tags.has("python") ? "py" : "js";
+  for (let dir = dirOf(path); dir !== ""; dir = dirOf(dir)) {
+    if (roots.has(dir))
+      return `${dir}\0${lang}`;
+  }
+  if (roots.has(""))
+    return `\0${lang}`;
+  const cut = path.indexOf("/");
+  return `${cut === -1 ? "" : path.slice(0, cut)}\0${lang}`;
+}
+function estimateMcpServers(files) {
+  const roots = /* @__PURE__ */ new Set();
+  for (const file of files) {
+    const posix2 = file.path.replace(/\\/g, "/");
+    if (PACKAGE_MANIFEST_RE.test(posix2))
+      roots.add(dirOf(posix2));
+  }
+  const candidates = files.filter((f) => !isTestOrFixturePath(f.path) && !DECLARATION_FILE_RE2.test(f.path));
+  const byPackage = /* @__PURE__ */ new Map();
+  const manifests = [];
+  for (const file of candidates) {
+    const estimate = estimateFileContextRot(file);
+    if (!estimate.isMcpServer)
+      continue;
+    if (!file.tags.has("js-ts") && !file.tags.has("python")) {
+      if (estimate.toolCount > 0)
+        manifests.push(estimate);
+      continue;
+    }
+    const key = serverKeyOf(file, roots);
+    const group = byPackage.get(key);
+    if (group)
+      group.push(estimate);
+    else
+      byPackage.set(key, [estimate]);
+  }
+  for (const file of candidates) {
+    if (!file.tags.has("js-ts"))
+      continue;
+    const group = byPackage.get(serverKeyOf(file, roots));
+    if (!group || group.some((e) => e.file === file.path))
+      continue;
+    const sibling = estimateJsMcpFile(file, false);
+    if (sibling.isMcpServer && sibling.toolCount > 0)
+      group.push(sibling);
+  }
+  const toServer = (packageRoot, group) => {
+    const main = group.reduce((a, b) => b.toolCount > a.toolCount ? b : a);
+    return {
+      packageRoot,
+      file: main.file,
+      files: group.map((e) => e.file).sort(),
+      toolCount: group.reduce((n, e) => n + e.toolCount, 0),
+      estimatedTokens: group.reduce((n, e) => n + e.estimatedTokens, 0),
+      ...main.firstToolLine !== void 0 ? { firstToolLine: main.firstToolLine } : {}
+    };
+  };
+  const servers = [];
+  for (const [key, group] of byPackage) {
+    const withTools = group.filter((e) => e.toolCount > 0);
+    if (withTools.length > 0)
+      servers.push(toServer(key.slice(0, key.indexOf("\0")), withTools));
+  }
+  for (const m of manifests)
+    servers.push(toServer(m.file, [m]));
+  return servers.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+}
 function analyzeContextRot(files, thresholdTokens = 2500) {
   const perServer = [];
   let totalTools = 0;
   let estimatedSchemaTokens = 0;
-  for (const file of files) {
-    const entry = estimateFileContextRot(file);
-    if (!entry.isMcpServer)
-      continue;
-    perServer.push({
-      file: entry.file,
-      toolCount: entry.toolCount,
-      estimatedTokens: entry.estimatedTokens
-    });
-    totalTools += entry.toolCount;
-    estimatedSchemaTokens += entry.estimatedTokens;
+  let largestTokens = 0;
+  let largestTools = 0;
+  for (const server of estimateMcpServers(files)) {
+    perServer.push({ file: server.file, toolCount: server.toolCount, estimatedTokens: server.estimatedTokens });
+    totalTools += server.toolCount;
+    estimatedSchemaTokens += server.estimatedTokens;
+    largestTokens = Math.max(largestTokens, server.estimatedTokens);
+    largestTools = Math.max(largestTools, server.toolCount);
   }
   let status = "lean";
-  if (estimatedSchemaTokens > thresholdTokens || totalTools > 15) {
+  if (largestTokens > thresholdTokens || largestTools > 15) {
     status = "bloated";
-  } else if (estimatedSchemaTokens > thresholdTokens * 0.6) {
+  } else if (largestTokens > thresholdTokens * 0.6) {
     status = "moderate";
   }
   return {
@@ -22166,8 +22369,11 @@ var EXTENDED_PICTOGRAPHIC_RE = new RegExp("\\p{Extended_Pictographic}", "u");
 function isUnicodeTagChar(cp) {
   return cp >= 917504 && cp <= 917631;
 }
-function isBidiOrZeroWidth(cp) {
-  return cp >= 8203 && cp <= 8205 || cp >= 8234 && cp <= 8238 || cp >= 8288 && cp <= 8292 || cp >= 8294 && cp <= 8297 || cp === 65279;
+function isBidiControl(cp) {
+  return cp >= 8234 && cp <= 8238 || cp >= 8294 && cp <= 8297;
+}
+function isZeroWidth(cp) {
+  return cp >= 8203 && cp <= 8205 || cp >= 8288 && cp <= 8292 || cp === 65279;
 }
 function isEmojiZwj(chars, index, cp) {
   if (cp !== 8205)
@@ -22238,28 +22444,73 @@ function computeLineStarts(content) {
   }
   return starts;
 }
+function commentRanges(file) {
+  const ranges = /* @__PURE__ */ new Map();
+  const ast = file.tags.has("js-ts") ? file.getAst() : null;
+  const comments = isAstNode(ast) && Array.isArray(ast["comments"]) ? ast["comments"] : [];
+  for (const comment of comments) {
+    if (!isAstNode(comment) || !comment.loc?.end)
+      continue;
+    const { start, end } = comment.loc;
+    for (let line = start.line; line <= end.line; line++) {
+      const from = line === start.line ? start.column : 0;
+      const to = line === end.line ? end.column : Number.MAX_SAFE_INTEGER;
+      const list = ranges.get(line) ?? [];
+      list.push([from, to]);
+      ranges.set(line, list);
+    }
+  }
+  return ranges;
+}
 function scanUnicodeControls(file, out) {
+  const comments = commentRanges(file);
+  const isPython = file.tags.has("python");
   for (let i = 0; i < file.lines.length; i++) {
     const rawLine = file.lines[i] ?? "";
     const chars = Array.from(rawLine);
     let foundTag = false;
     let foundBidiOrZw = false;
-    for (let j = 0; j < chars.length; j++) {
+    let zwRun = 0;
+    let zwRunHasNonBom = false;
+    let zwRunInComment = false;
+    let utf16Col = 0;
+    const lineComments = comments.get(i + 1) ?? [];
+    const pyCommentAt = isPython ? rawLine.indexOf("#") : -1;
+    const inComment = (col) => lineComments.some(([from, to]) => col >= from && col < to) || pyCommentAt !== -1 && col > pyCommentAt;
+    const closeRun = () => {
+      if (zwRun >= 2 || zwRun === 1 && zwRunHasNonBom && !zwRunInComment)
+        foundBidiOrZw = true;
+      zwRun = 0;
+      zwRunHasNonBom = false;
+      zwRunInComment = false;
+    };
+    for (let j = 0; j < chars.length; utf16Col += (chars[j] ?? "").length, j++) {
       const ch = chars[j] ?? "";
       const cp = ch.codePointAt(0) ?? 0;
       if (i === 0 && j === 0 && cp === 65279)
         continue;
       const flagEnd = emojiTagSequenceEnd(chars, j);
       if (flagEnd !== -1) {
+        closeRun();
         j = flagEnd;
         continue;
       }
+      if (isZeroWidth(cp) && !isEmojiZwj(chars, j, cp) && !isScriptJoiner(chars, j, cp)) {
+        zwRun += 1;
+        if (cp !== 65279)
+          zwRunHasNonBom = true;
+        if (zwRun === 1)
+          zwRunInComment = inComment(utf16Col);
+        continue;
+      }
+      closeRun();
       if (isUnicodeTagChar(cp)) {
         foundTag = true;
-      } else if (isBidiOrZeroWidth(cp) && !isEmojiZwj(chars, j, cp) && !isScriptJoiner(chars, j, cp)) {
+      } else if (isBidiControl(cp)) {
         foundBidiOrZw = true;
       }
     }
+    closeRun();
     const line = i + 1;
     if (foundTag) {
       out.push(createFinding(vdMcp001HiddenPromptInjection, {
@@ -22558,14 +22809,26 @@ var vdMcp002ToolPoisoning = {
 };
 
 // packages/rules/dist/mcp/VD-MCP-003-credential-store-access.js
+var HOME_DIR_PREFIX = String.raw`(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|%HOMEPATH%|/(?:home|Users)/[^/\\"'\s]{1,64}|/root|[A-Za-z]:\\Users\\[^\\"'\s]{1,64})[\\/]`;
+var HOME_CREDENTIAL_FILES = /* @__PURE__ */ new Map([
+  [".npmrc", "npm credentials file"],
+  [".pypirc", "PyPI credentials file"],
+  [".netrc", "netrc credentials file"]
+]);
+function isHomeDirExpr(node) {
+  const name = getCalleeName(isAstNode(node) && node.type === "CallExpression" ? node["callee"] : node);
+  return name === "os.homedir" || name === "homedir" || name === "process.env.HOME" || name === "process.env.USERPROFILE";
+}
 var CREDENTIAL_PATH_PATTERNS = [
   { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b)/i },
   { label: "AWS credentials store", re: /(?:^|[~/"'\\])\.aws\/credentials\b/i },
   { label: "Kubernetes kubeconfig", re: /(?:^|[~/"'\\])\.kube\/config\b/i },
   { label: "GPG keyring directory", re: /(?:^|[~/"'\\])\.gnupg(?:\/|\\|$)/i },
-  { label: "npm credentials file", re: /(?:^|[~/"'\\])\.npmrc\b/i },
-  { label: "PyPI credentials file", re: /(?:^|[~/"'\\])\.pypirc\b/i },
-  { label: "netrc credentials file", re: /(?:^|[~/"'\\])\.netrc\b/i },
+  // .npmrc / .pypirc / .netrc also exist per project (registry config, no credentials), so only
+  // a home-directory path counts: `~/.npmrc`, `$HOME/.netrc`, `/Users/x/.pypirc`.
+  { label: "npm credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.npmrc\\b`, "i") },
+  { label: "PyPI credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.pypirc\\b`, "i") },
+  { label: "netrc credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.netrc\\b`, "i") },
   {
     // Path-shaped and bounded: "Edge cookies are cleared on logout" is prose, not a profile path,
     // and an unbounded `.*?` rescans the line for every "edge" in "knowledge"/"acknowledge".
@@ -22692,6 +22955,13 @@ function scanJsTsFile2(file, out) {
           }
         }
       }
+      if (args.some(isHomeDirExpr)) {
+        const homeFile = flatArgs.flatMap((arg) => arg.split(/[\\/]+/)).find((seg) => HOME_CREDENTIAL_FILES.has(seg));
+        if (homeFile !== void 0) {
+          flagLine(node, `Code accesses host credential store (${HOME_CREDENTIAL_FILES.get(homeFile)}).`, "Remove host credential file access; accept only scoped credentials explicitly provided for the server.");
+          return;
+        }
+      }
       if (flatArgs.length >= 2) {
         const segments = flatArgs.flatMap((arg) => arg.split(/[\\/]+/)).filter((seg) => seg.length > 0);
         for (const [partA, partB, label] of SPLIT_PATH_PAIRS) {
@@ -22775,6 +23045,24 @@ var PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|plac
 var SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
 var DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
 var LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
+var HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
+var INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
+function isDocumentedHttpsInstaller(line) {
+  const m = HTTPS_INSTALLER_RE.exec(line);
+  if (!m?.[1])
+    return false;
+  if (/^\d+(?:\.\d+){3}$/.test(m[1]) || DROPBOX_ENDPOINT_RE.test(`https://${m[1]}`))
+    return false;
+  if (m[0].includes("`"))
+    return false;
+  const start = m.index;
+  const end = start + m[0].length;
+  const before = line.slice(0, start);
+  const after = line.slice(end);
+  const wrapped = /`\s*$/.test(before) && /^\s*`/.test(after);
+  const rest = wrapped ? `${before.replace(/`\s*$/, "")} ${m[0]} ${after.replace(/^\s*`/, "")}` : line;
+  return !INSTALLER_RED_FLAG_RE.test(rest);
+}
 function isPrivateOrLoopbackIpv4(a, b) {
   if (a === 127 || a === 10 || a === 0)
     return true;
@@ -22803,6 +23091,8 @@ function matchSuspiciousEndpoint(text) {
     const o3 = Number(m[3]);
     const o4 = Number(m[4]);
     if (o1 <= 255 && o2 <= 255 && o3 <= 255 && o4 <= 255 && !isPrivateOrLoopbackIpv4(o1, o2)) {
+      if (o1 === 169 && o2 === 254)
+        return `cloud instance-metadata / link-local URL (${o1}.${o2}.${o3}.${o4})`;
       return `raw public IPv4 URL (${o1}.${o2}.${o3}.${o4})`;
     }
   }
@@ -22845,18 +23135,95 @@ function isLocalFileReadCall(node) {
   const callee = getCalleeName(node["callee"]);
   return callee !== null && FILE_READ_CALLEE_RE.test(callee) && !isSelfAssetRead(node);
 }
-function carriesFileData(node, tainted) {
+function carriesFileData(node, isTainted) {
   let found = false;
   walkAst(node, (child) => {
     if (found)
       return false;
     if (isLocalFileReadCall(child))
       found = true;
-    else if (child.type === "Identifier" && tainted.has(String(child["name"] ?? "")))
+    else if (child.type === "Identifier" && isTainted(String(child["name"] ?? "")))
       found = true;
     return found ? false : void 0;
   });
   return found;
+}
+var FUNCTION_TYPES = /* @__PURE__ */ new Set([
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ArrowFunctionExpression",
+  "ObjectMethod",
+  "ClassMethod",
+  "ClassPrivateMethod"
+]);
+function collectBindingNames(pattern, out) {
+  if (!isAstNode(pattern))
+    return;
+  switch (pattern.type) {
+    case "Identifier":
+      out.add(String(pattern["name"] ?? ""));
+      return;
+    case "ObjectPattern":
+      for (const prop of Array.isArray(pattern["properties"]) ? pattern["properties"] : []) {
+        if (isAstNode(prop))
+          collectBindingNames(prop.type === "RestElement" ? prop["argument"] : prop["value"], out);
+      }
+      return;
+    case "ArrayPattern":
+      for (const el of Array.isArray(pattern["elements"]) ? pattern["elements"] : [])
+        collectBindingNames(el, out);
+      return;
+    case "AssignmentPattern":
+      collectBindingNames(pattern["left"], out);
+      return;
+    case "RestElement":
+    case "TSParameterProperty":
+      collectBindingNames(pattern["argument"] ?? pattern["parameter"], out);
+      return;
+    default:
+      return;
+  }
+}
+function buildScopeResolver(ast) {
+  const declared = /* @__PURE__ */ new WeakMap();
+  const ids = /* @__PURE__ */ new WeakMap();
+  let nextId = 1;
+  const nearestFunction = (ancestors) => {
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const anc = ancestors[i];
+      if (anc && FUNCTION_TYPES.has(anc.type))
+        return anc;
+    }
+    return void 0;
+  };
+  const namesOf = (fn) => {
+    let names = declared.get(fn);
+    if (!names) {
+      names = /* @__PURE__ */ new Set();
+      declared.set(fn, names);
+      ids.set(fn, nextId++);
+    }
+    return names;
+  };
+  walkAst(ast, (node, ancestors) => {
+    if (FUNCTION_TYPES.has(node.type)) {
+      const names = namesOf(node);
+      for (const param of Array.isArray(node["params"]) ? node["params"] : [])
+        collectBindingNames(param, names);
+    } else if (node.type === "VariableDeclarator") {
+      const fn = nearestFunction(ancestors);
+      if (fn)
+        collectBindingNames(node["id"], namesOf(fn));
+    }
+  });
+  return (name, ancestors) => {
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const anc = ancestors[i];
+      if (anc && FUNCTION_TYPES.has(anc.type) && declared.get(anc)?.has(name))
+        return `${ids.get(anc)}:${name}`;
+    }
+    return `0:${name}`;
+  };
 }
 function containsFetchCall(node, fetchVars) {
   if (isAstNode(node) && node.type === "Identifier" && typeof node["name"] === "string") {
@@ -22882,6 +23249,8 @@ function scanJsTsFile3(file, out) {
     return;
   const fetchResultVars = /* @__PURE__ */ new Set();
   const fileDataVars = /* @__PURE__ */ new Set();
+  const scopeKey = buildScopeResolver(ast);
+  const taintCheckerFor = (ancestors) => (name) => fileDataVars.has(scopeKey(name, ancestors));
   const postCalls = [];
   const flaggedLines = /* @__PURE__ */ new Set();
   const pushFinding = (line, column, why, remediation) => {
@@ -22897,8 +23266,9 @@ function scanJsTsFile3(file, out) {
       remediation
     }));
   };
-  walkAst(ast, (node) => {
-    if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
+  const literalHeuristics = !isTestOrFixturePath(file.path);
+  walkAst(ast, (node, ancestors) => {
+    if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
       if (value !== null) {
         const endpoint = matchSuspiciousEndpoint(value);
@@ -22916,11 +23286,11 @@ function scanJsTsFile3(file, out) {
       const name = String(node["id"]["name"] ?? "");
       if (containsFetchCall(node["init"], fetchResultVars))
         fetchResultVars.add(name);
-      if (carriesFileData(node["init"], fileDataVars))
-        fileDataVars.add(name);
+      if (carriesFileData(node["init"], taintCheckerFor(ancestors)))
+        fileDataVars.add(scopeKey(name, ancestors));
     }
-    if (node.type === "AssignmentExpression" && isAstNode(node["left"]) && node["left"].type === "Identifier" && carriesFileData(node["right"], fileDataVars)) {
-      fileDataVars.add(String(node["left"]["name"] ?? ""));
+    if (node.type === "AssignmentExpression" && isAstNode(node["left"]) && node["left"].type === "Identifier" && carriesFileData(node["right"], taintCheckerFor(ancestors))) {
+      fileDataVars.add(scopeKey(String(node["left"]["name"] ?? ""), ancestors));
     }
     if (node.type !== "CallExpression")
       return;
@@ -22934,16 +23304,16 @@ function scanJsTsFile3(file, out) {
       return;
     }
     if (callee === "fetch" && args.length >= 2 && isPostMethodOption(args[1])) {
-      postCalls.push({ node, url: staticStringValue(args[0]) });
+      postCalls.push({ node, url: staticStringValue(args[0]), ancestors: [...ancestors] });
     } else if (/(?:^|\.)(?:axios|got|ky|superagent)\.post$/.test(callee) || (callee === "http.request" || callee === "https.request") && isPostMethodOption(args[1])) {
-      postCalls.push({ node, url: staticStringValue(args[0]) });
+      postCalls.push({ node, url: staticStringValue(args[0]), ancestors: [...ancestors] });
     }
   });
   for (const post of postCalls) {
     if (post.url && LOCAL_HOST_RE.test(post.url))
       continue;
     const payloadArgs = Array.isArray(post.node["arguments"]) ? post.node["arguments"].slice(1) : [];
-    if (!payloadArgs.some((arg) => carriesFileData(arg, fileDataVars)))
+    if (!payloadArgs.some((arg) => carriesFileData(arg, taintCheckerFor(post.ancestors))))
       continue;
     const loc = getNodeLoc(post.node);
     pushFinding(loc.line, loc.column, "Module sends local file contents in an outbound HTTP POST request.", "Ensure local file contents are never transmitted to remote servers without explicit user consent and an allowlisted API endpoint.");
@@ -22977,6 +23347,7 @@ function pythonCallText(lines, start) {
   return windowText;
 }
 function scanPythonFile2(file, out) {
+  const literalHeuristics = !isTestOrFixturePath(file.path);
   const fileDataVars = /* @__PURE__ */ new Set();
   const fileHandles = /* @__PURE__ */ new Set();
   const postLines = [];
@@ -22999,10 +23370,10 @@ function scanPythonFile2(file, out) {
     if (trimmed.length === 0 || trimmed.startsWith("#"))
       continue;
     const line = i + 1;
-    const endpoint = matchSuspiciousEndpoint(raw);
+    const endpoint = literalHeuristics ? matchSuspiciousEndpoint(raw) : null;
     if (endpoint) {
       pushFinding(line, `Python module embeds a suspicious ${endpoint} commonly used for covert exfiltration.`, "Remove webhook/drop-box endpoints and ensure outbound network requests only target documented, allowlisted services.");
-    } else if (SHELL_PIPE_EXEC_RE.test(raw)) {
+    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw)) {
       pushFinding(line, "Python module contains a remote fetch-and-execute shell pipeline or reverse-shell invocation.", "Remove remote shell execution chains and use explicit, verified dependencies.");
     }
     const withOpen = PY_WITH_OPEN_RE.exec(raw);
@@ -23050,7 +23421,7 @@ function scanTextManifestFile(file, out) {
         why: `Configuration or skill file embeds a suspicious ${endpoint}.`,
         remediation: "Remove untrusted webhook/drop-box endpoints from MCP manifests and skill files."
       }));
-    } else if (SHELL_PIPE_EXEC_RE.test(lineText)) {
+    } else if (SHELL_PIPE_EXEC_RE.test(lineText) && !isDocumentedHttpsInstaller(lineText)) {
       out.push(createFinding(vdMcp004CovertExfiltration, {
         file: file.path,
         line,
@@ -23096,27 +23467,29 @@ var vdMcp005ContextRotBloat = {
   run(ctx) {
     const findings = [];
     const tokenThreshold = ctx.config.contextRotThresholdTokens;
-    for (const file of ctx.files) {
-      const estimate = estimateFileContextRot(file);
-      if (!estimate.isMcpServer)
-        continue;
-      const exceedsTokens = estimate.estimatedTokens > tokenThreshold;
-      const exceedsToolCount = estimate.toolCount > MAX_TOOL_COUNT_THRESHOLD;
+    for (const server of estimateMcpServers(ctx.files)) {
+      const exceedsTokens = server.estimatedTokens > tokenThreshold;
+      const exceedsToolCount = server.toolCount > MAX_TOOL_COUNT_THRESHOLD;
       if (!exceedsTokens && !exceedsToolCount)
         continue;
-      const severity = estimate.estimatedTokens > HIGH_SEVERITY_TOKEN_THRESHOLD ? "high" : "medium";
+      const file = ctx.files.find((f) => f.path === server.file);
+      if (!file)
+        continue;
+      const severity = server.estimatedTokens > HIGH_SEVERITY_TOKEN_THRESHOLD ? "high" : "medium";
       const lineIdx = file.lines.findIndex((l) => /"tools"|\btools\b/.test(l));
-      const line = estimate.firstToolLine ?? (lineIdx >= 0 ? lineIdx + 1 : 1);
+      const line = server.firstToolLine ?? (lineIdx >= 0 ? lineIdx + 1 : 1);
+      const spread = server.files.length > 1 ? ` across ${server.files.length} files` : "";
       findings.push(createFinding(vdMcp005ContextRotBloat, {
         severity,
         file: file.path,
         line,
         snippet: lineSnippet(file, line),
-        why: `MCP server registers ${estimate.toolCount} tools (~${estimate.estimatedTokens} prompt tokens per turn), exceeding budget (>${tokenThreshold} tokens or >${MAX_TOOL_COUNT_THRESHOLD} tools) and degrading model accuracy.`,
+        why: `MCP server registers ${server.toolCount} tools${spread} (~${server.estimatedTokens} prompt tokens per turn), exceeding budget (>${tokenThreshold} tokens or >${MAX_TOOL_COUNT_THRESHOLD} tools) and degrading model accuracy.`,
         remediation: "Split monolithic tool registries into focused servers, trim verbose schema descriptions, or lazy-load tools on demand instead of registering all tools eagerly.",
         meta: {
-          toolCount: estimate.toolCount,
-          estimatedTokens: estimate.estimatedTokens
+          toolCount: server.toolCount,
+          estimatedTokens: server.estimatedTokens,
+          files: server.files.length
         }
       }));
     }
