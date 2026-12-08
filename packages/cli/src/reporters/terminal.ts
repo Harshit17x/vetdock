@@ -3,6 +3,14 @@ import { SEVERITIES, type Finding, type ScanResult, type Severity } from "@vetdo
 
 export interface TerminalFormatOptions {
   readonly color?: boolean;
+  /** CLI command that produced the result, echoed in the footer tip. Defaults to `scan`. */
+  readonly command?: "scan" | "inspect";
+}
+
+/** Quotes a target for a copy-pasteable POSIX shell command; plain paths and URLs stay bare. */
+function shellQuote(value: string): string {
+  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function shouldUseColor(explicit?: boolean): boolean {
@@ -119,7 +127,9 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
   if (result.findings.length > 0) {
     lines.push(ruleLine);
     lines.push(
-      `  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold("npx vetdock scan . --fix-prompt")}`,
+      `  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold(
+        `npx vetdock ${options.command ?? "scan"} ${shellQuote(result.target || ".")} --fix-prompt`,
+      )}`,
     );
   }
 

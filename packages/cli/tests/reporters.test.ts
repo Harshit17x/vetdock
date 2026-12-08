@@ -62,7 +62,20 @@ describe("CLI reporters", () => {
     expect(text).toContain("63/100");
     expect(text).toContain("Context Rot: BLOATED (18 tools across 1 server(s), ~3200 tokens/turn)");
     expect(text).toContain("VD-APP-001");
-    expect(text).toContain("npx vetdock scan . --fix-prompt");
+    expect(text).toContain("npx vetdock scan examples/sample --fix-prompt");
+  });
+
+  it("echoes the actual scan target and command in the --fix-prompt footer tip", () => {
+    const tip = (result: ScanResult, command?: "scan" | "inspect") =>
+      formatTerminalReport(result, { color: false, ...(command ? { command } : {}) });
+    expect(tip({ ...SAMPLE_RESULT, target: "." })).toContain("npx vetdock scan . --fix-prompt");
+    expect(tip({ ...SAMPLE_RESULT, target: "https://github.com/acme/mcp-server" }, "inspect")).toContain(
+      "npx vetdock inspect https://github.com/acme/mcp-server --fix-prompt",
+    );
+    expect(tip({ ...SAMPLE_RESULT, target: "my app's dir" })).toContain(
+      "npx vetdock scan 'my app'\\''s dir' --fix-prompt",
+    );
+    expect(tip({ ...SAMPLE_RESULT, findings: [] })).not.toContain("--fix-prompt");
   });
 
   it("formats structured fix-prompt checklist grouped by file", () => {

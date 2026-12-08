@@ -1,0 +1,62 @@
+name: New rule request
+description: Propose a new deterministic VD-APP-* or VD-MCP-* detection rule.
+title: "[Rule]: "
+labels: ["new-rule"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Good rules catch one concrete, high-impact pattern with few false positives. Use **synthetic** code only, with no real credentials and no working exploit payloads.
+  - type: dropdown
+    id: family
+    attributes:
+      label: Rule family
+      options:
+        - VD-APP (application security)
+        - VD-MCP (MCP / agent supply chain)
+    validations:
+      required: true
+  - type: textarea
+    id: risk
+    attributes:
+      label: What should the linter detect, and why is it risky?
+      placeholder: Detect unparameterized SQL template interpolation passed to db.query(), which allows ...
+    validations:
+      required: true
+  - type: textarea
+    id: positives
+    attributes:
+      label: Positive fixtures (must trigger), at least 2
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: negatives
+    attributes:
+      label: Negative fixtures (realistic look-alikes that must NOT trigger), at least 2
+      render: ts
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Suggested severity
+      options: [critical, high, medium, low, info]
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Detection approach
+      description: AST node shapes, file types, or path conventions the rule should key on. Must be deterministic, with no network or LLM calls.
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Advisories, CVEs, write-ups, or docs that describe the risk.
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd like to implement this rule myself (see CONTRIBUTING.md).

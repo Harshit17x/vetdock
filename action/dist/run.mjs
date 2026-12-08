@@ -23244,6 +23244,11 @@ function formatMarkdownReport(result) {
 
 // packages/cli/dist/reporters/terminal.js
 var import_picocolors = __toESM(require_picocolors(), 1);
+function shellQuote(value) {
+  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value))
+    return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 function shouldUseColor(explicit) {
   if (explicit === false)
     return false;
@@ -23324,7 +23329,7 @@ function formatTerminalReport(result, options = {}) {
   }
   if (result.findings.length > 0) {
     lines.push(ruleLine);
-    lines.push(`  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold("npx vetdock scan . --fix-prompt")}`);
+    lines.push(`  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold(`npx vetdock ${options.command ?? "scan"} ${shellQuote(result.target || ".")} --fix-prompt`)}`);
   }
   lines.push("");
   return lines.join("\n");

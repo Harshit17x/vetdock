@@ -40,7 +40,11 @@ describe("vetdock CLI integration", () => {
     expect(out).toContain("SHIP GATE: BLOCKED");
     expect(out).toContain("Grade: F");
     expect(out).toContain("Context Rot: BLOATED");
-    expect(out).toContain("npx vetdock scan . --fix-prompt");
+    // Footer tip echoes the target actually scanned, not a hardcoded ".".
+    const tipLine = out.split("\n").find((line) => line.includes("--fix-prompt")) ?? "";
+    expect(tipLine).toContain("npx vetdock scan ");
+    expect(tipLine).toContain(CANARY_DIR);
+    expect(tipLine).not.toContain("scan . --fix-prompt");
   });
 
   it("outputs valid JSON, valid SARIF 2.1.0, and structured --fix-prompt Markdown on canary app", async () => {

@@ -1,6 +1,32 @@
 {
   "name": "vetdock",
   "version": "0.1.0",
+  "description": "100% local, zero-login security & MCP supply-chain gate: deterministic checks for leaked secrets, Supabase RLS, unauthenticated routes, CORS, injection sinks, and poisoned MCP servers.",
+  "license": "Apache-2.0",
+  "author": "Harshit Bisht",
+  "keywords": [
+    "security",
+    "cli",
+    "mcp",
+    "ai-agents",
+    "supabase",
+    "devsecops",
+    "static-analysis",
+    "vibe-coding"
+  ],
+  "homepage": "https://github.com/Harshit17x/vetdock#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Harshit17x/vetdock.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/Harshit17x/vetdock/issues"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/Harshit17x"
+  },
   "type": "module",
   "bin": {
     "vetdock": "./dist/cli.mjs"
@@ -13,17 +39,33 @@
       "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsup"
+    "build": "tsup",
+    "prepack": "node -e \"for (const f of ['README.md', 'LICENSE']) require('node:fs').copyFileSync('../../' + f, f)\"",
+    "postpack": "node -e \"for (const f of ['README.md', 'LICENSE']) require('node:fs').rmSync(f, { force: true })\""
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
   },
   "dependencies": {
     "@babel/parser": "^7.26.0",
-    "@vetdock/core": "*",
-    "@vetdock/rules": "*",
     "cac": "^6.7.14",
     "ignore": "^7.0.3",
     "picocolors": "^1.1.1",
     "tinyglobby": "^0.2.10"
+  },
+  "devDependencies": {
+    "@vetdock/core": "*",
+    "@vetdock/rules": "*"
   }
 }

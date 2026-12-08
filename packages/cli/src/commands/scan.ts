@@ -176,7 +176,12 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
   } else if (options.markdown) {
     io.stdout(formatMarkdownReport(result));
   } else if (options.sarif !== "-") {
-    io.stdout(formatTerminalReport(result, { color: options.color }));
+    io.stdout(
+      formatTerminalReport(result, {
+        color: options.color,
+        command: defaultMode === "mcp" ? "inspect" : "scan",
+      }),
+    );
     if (options.sarif) {
       io.stderr(`SARIF 2.1.0 report written to ${options.sarif}`);
     }
