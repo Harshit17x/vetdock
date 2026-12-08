@@ -1,22 +1,57 @@
 import type { Finding, Rule, ScannedFile } from "@vetdock/core";
 import {
+  getCalleeChain,
   getCalleeName,
   getNodeLoc,
   isAstNode,
   lineSnippet,
   staticStringValue,
+  templateQuasiTexts,
   walkAst,
   type AstNode,
 } from "../utils/ast.js";
-import { createFinding } from "../utils/findings.js";
+import { createFinding, type FindingInput } from "../utils/findings.js";
+import { isTestOrFixturePath } from "../utils/paths.js";
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const EXPRESS_MUTATION_METHODS = new Set(["post", "put", "patch", "delete"]);
 
-const SKIPPED_FILE_PATH_RE =
-  /(?:^|\/)(?:app\/)?api\/auth(?:\/|$)|(?:^|\/)(?:app\/|pages\/)?api\/(?:login|signup|health)(?:\/route)?\.[cm]?[jt]sx?$/i;
-const SKIPPED_ROUTE_LITERAL_RE =
-  /^\/(?:api\/)?(?:auth(?:\/|$)|login(?:\/|$)|signup(?:\/|$)|health(?:\/|$))/i;
+/**
+ * First path segment (after `api/` and an optional `vN/`) of endpoints that are
+ * public by design: the sign-in / sign-up / recovery flow itself and probes.
+ */
+const PUBLIC_ENDPOINT_SEGMENTS: ReadonlySet<string> = new Set([
+  "auth", "login", "logout", "signin", "sign-in", "signup", "sign-up", "signout", "sign-out", "register",
+  "forgot-password", "reset-password", "verify-email", "magic-link", "otp", "oauth", "sso",
+  "health", "healthz", "healthcheck", "ping", "ready", "readiness", "liveness",
+]);
+
+function firstEndpointSegment(segments: readonly string[]): string | undefined {
+  const apiIdx = segments.lastIndexOf("api");
+  if (apiIdx === -1) return undefined;
+  let idx = apiIdx + 1;
+  if (/^v\d+$/i.test(segments[idx] ?? "")) idx += 1;
+  return segments[idx]?.toLowerCase().replace(/\.[cm]?[jt]sx?$/i, "");
+}
+
+function isPublicEndpointFile(path: string): boolean {
+  const first = firstEndpointSegment(path.replace(/\\/g, "/").split("/"));
+  return first !== undefined && PUBLIC_ENDPOINT_SEGMENTS.has(first);
+}
+
+function isPublicEndpointRoute(route: string): boolean {
+  const segments = route.split("/").filter((seg) => seg.length > 0);
+  let idx = 0;
+  if (segments[idx]?.toLowerCase() === "api") idx += 1;
+  if (/^v\d+$/i.test(segments[idx] ?? "")) idx += 1;
+  const first = segments[idx]?.toLowerCase();
+  return first !== undefined && PUBLIC_ENDPOINT_SEGMENTS.has(first);
+}
+
+/** Next.js `middleware.ts` / `proxy.ts` (root or `src/`). */
+const NEXT_MIDDLEWARE_FILE_RE = /^(?:src\/)?(?:middleware|proxy)\.[cm]?[jt]s$/i;
+const MIDDLEWARE_AUTH_SIGNAL_RE =
+  /\b(?:clerkMiddleware|authMiddleware|withAuth|NextAuth|getToken|updateSession|createMiddlewareClient|createServerClient|jwtVerify|kindeMiddleware|auth)\s*\(|supabase\.auth\.|export\s*\{\s*auth\s+as\s+(?:middleware|proxy)\b|export\s+(?:default\s+)?auth\b/;
 
 const APP_ROUTER_FILE_RE = /(?:^|\/)route\.[cm]?[jt]sx?$/i;
 const PAGES_API_FILE_RE = /(?:^|\/)pages\/api\/.*\.[cm]?[jt]sx?$/i;
@@ -52,7 +87,19 @@ const AUTH_EXACT_NAMES = new Set([
   "verifywebhooksignature",
   "verifywebhook",
   "timingsafeequal",
+  "getclaims",
+  "validaterequest",
+  "jwt",
+  "expressjwt",
+  "verifysessioncookie",
 ]);
+
+/** `getCurrentUser`, `requireUser`, `getSessionUser`, `getLoggedInUser`, `requireSession`, `getKindeServerSession`. */
+const AUTH_HELPER_RE =
+  /^(?:(?:get|require|ensure|assert|check|validate|verify|load|with)(?:current|session|signedin|loggedin|authed|authenticated)?(?:user|session|viewer|principal)|get\w*session)$/;
+
+/** Receivers whose `.verify(...)` is a token / signature check (`jwt.verify`, `jose.jwtVerify`, `wh.verify`). */
+const VERIFY_RECEIVER_RE = /(?:jwt|jose|jws|token|webhook|svix|wh|signature|hmac|crypto|verifier)/i;
 
 const WRITE_METHOD_NAMES = new Set([
   "create",
@@ -113,8 +160,77 @@ function isAuthName(name: string): boolean {
   const lower = lastSegment(name).toLowerCase();
   if (AUTH_EXACT_NAMES.has(lower)) return true;
   if (lower.includes("auth") && !lower.includes("unauth")) return true;
-  if (lower.includes("verify") && (lower.includes("sig") || lower.includes("token") || lower.includes("webhook"))) {
+  if (lower.startsWith("constructevent")) return true; // stripe.webhooks.constructEvent / constructEventAsync
+  if (AUTH_HELPER_RE.test(lower)) return true;
+  if (
+    lower.includes("verify") &&
+    /(?:sig|token|webhook|session|cookie|jwt|request|hmac)/.test(lower)
+  ) {
     return true;
+  }
+  return false;
+}
+
+/** Auth check from a callee chain, including chains through calls: `(await createClient()).auth.getUser()`. */
+function isAuthCall(callee: unknown): boolean {
+  const chain = getCalleeChain(callee);
+  const last = chain.at(-1) ?? "";
+  if (last && isAuthName(last)) return true;
+  if (last.toLowerCase() === "verify" && chain.slice(0, -1).some((seg) => VERIFY_RECEIVER_RE.test(seg))) {
+    return true;
+  }
+  return false;
+}
+
+const SECRET_ENV_NAME_RE = /(?:SECRET|TOKEN|KEY|PASSWORD|PASS)$/i;
+const AUTH_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "authorization",
+  "x-api-key",
+  "api-key",
+  "x-cron-secret",
+  "x-webhook-secret",
+  "x-admin-key",
+  "x-admin-token",
+]);
+
+/** `process.env.CRON_SECRET`, `process.env["ADMIN_TOKEN"]`. */
+function referencesSecretEnv(node: unknown): boolean {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found) return false;
+    if (child.type === "MemberExpression" || child.type === "OptionalMemberExpression") {
+      const name = getCalleeName(child);
+      if (name?.startsWith("process.env.") && SECRET_ENV_NAME_RE.test(name.slice("process.env.".length))) {
+        found = true;
+        return false;
+      }
+    }
+  });
+  return found;
+}
+
+/**
+ * Manual shared-secret checks: `if (req.headers.authorization !== \`Bearer ${process.env.CRON_SECRET}\`)`
+ * or `if (request.headers.get("x-api-key") !== process.env.ADMIN_KEY)`.
+ */
+function isSecretComparison(node: AstNode): boolean {
+  if (node.type !== "BinaryExpression") return false;
+  const op = node["operator"];
+  if (op !== "===" && op !== "!==" && op !== "==" && op !== "!=") return false;
+  return referencesSecretEnv(node["left"]) || referencesSecretEnv(node["right"]);
+}
+
+function isAuthHeaderRead(node: AstNode): boolean {
+  if (node.type === "CallExpression") {
+    const chain = getCalleeChain(node["callee"]);
+    if (chain.at(-1) === "get" && chain.at(-2) === "headers") {
+      const arg0 = Array.isArray(node["arguments"]) ? staticStringValue(node["arguments"][0]) : null;
+      return arg0 !== null && AUTH_HEADER_NAMES.has(arg0.toLowerCase());
+    }
+  }
+  if (node.type === "MemberExpression") {
+    const chain = getCalleeChain(node);
+    return chain.at(-2) === "headers" && AUTH_HEADER_NAMES.has((chain.at(-1) ?? "").toLowerCase());
   }
   return false;
 }
@@ -145,60 +261,91 @@ function fileUsesSvixVerify(ast: unknown): boolean {
 function hasAuthVerification(node: AstNode, svixVerifiedInFile: boolean): boolean {
   if (svixVerifiedInFile) return true;
   let found = false;
+  let readsAuthHeader = false;
+  let comparesValues = false;
 
   walkAst(node, (child) => {
     if (found) return false;
-    if (child.type === "CallExpression") {
-      const callee = getCalleeName(child["callee"]);
-      if (callee && isAuthName(callee)) {
-        found = true;
-        return false;
-      }
-      if (callee && lastSegment(callee).toLowerCase() === "constructevent") {
-        found = true;
-        return false;
-      }
+    if ((child.type === "CallExpression" || child.type === "OptionalCallExpression") && isAuthCall(child["callee"])) {
+      found = true;
+      return false;
     }
+    if (isSecretComparison(child)) {
+      found = true;
+      return false;
+    }
+    if (isAuthHeaderRead(child)) readsAuthHeader = true;
+    if (child.type === "BinaryExpression" && /^[!=]==?$/.test(String(child["operator"]))) comparesValues = true;
   });
 
-  return found;
+  // An API key / bearer header read that is then compared counts as a shared-secret check.
+  return found || (readsAuthHeader && comparesValues);
 }
 
 function extractSqlPreview(arg: unknown): string | null {
   const staticStr = staticStringValue(arg);
   if (staticStr !== null) return staticStr;
-  if (isAstNode(arg) && arg.type === "TemplateLiteral" && Array.isArray(arg["quasis"])) {
-    return arg["quasis"]
-      .map((q) => (isAstNode(q) && isAstNode(q["value"]) ? String(q["value"]["raw"] ?? "") : ""))
-      .join(" ");
-  }
+  if (isAstNode(arg) && arg.type === "TemplateLiteral") return templateQuasiTexts(arg).join(" ? ");
   return null;
 }
 
+/** Receivers whose `update` / `delete` / `set` calls never touch a database. */
+const NON_DB_RECEIVER_RE =
+  /^(?:headers|searchparams|params|cookies?|cookiestore|map|set|cache|weakmap|weakset|formdata|regexp|hash|hmac|cipher|decipher|signer|verifier|digest|md5|sha\d*|url|logger|console|create(?:hmac|hash|cipheriv|decipheriv|cipher|decipher|sign|verify))$/i;
+
+/** LLM SDK calls named `create` are completions, not data writes. */
+const LLM_CREATE_CHAIN_RE =
+  /(?:^|\.)(?:chat\.completions|completions|responses|embeddings|moderations|images|audio\.speech|audio\.transcriptions)\.(?:create|generate|stream)$|^anthropic\.(?:beta\.)?messages\.(?:create|stream)$/i;
+
+/** Firebase modular API and MongoDB driver write helpers. */
+const EXTRA_WRITE_NAMES: ReadonlySet<string> = new Set([
+  "adddoc",
+  "setdoc",
+  "updatedoc",
+  "deletedoc",
+  "insertone",
+  "insertmany",
+  "replaceone",
+  "bulkwrite",
+  "findoneandreplace",
+]);
+
 function isWriteCall(node: AstNode, execAliases: ReadonlySet<string>): boolean {
-  if (node.type !== "CallExpression") return false;
-  const callee = getCalleeName(node["callee"]);
-  if (!callee) return false;
+  if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return false;
+  const chain = getCalleeChain(node["callee"]);
+  if (chain.length === 0) return false;
+  const callee = chain.join(".");
 
   const lowerFull = callee.toLowerCase();
-  const seg = lastSegment(callee).toLowerCase();
-  const receiverSeg = callee.includes(".") ? lastSegment(callee.slice(0, callee.lastIndexOf("."))).toLowerCase() : "";
+  const seg = (chain.at(-1) ?? "").toLowerCase();
+  const receiverSeg = (chain.at(-2) ?? "").toLowerCase();
 
   if (execAliases.has(callee)) return true;
 
   if (seg === "query" || seg === "$queryraw" || seg === "$queryrawunsafe") {
     const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
-    const sqlText = extractSqlPreview(args[0]);
+    const first = args[0];
+    // Apollo / GraphQL clients: client.query({ query: GET_ITEMS }).
+    if (isAstNode(first) && first.type === "ObjectExpression") {
+      const textProp = (Array.isArray(first["properties"]) ? first["properties"] : []).find(
+        (prop) => isAstNode(prop) && prop.type === "ObjectProperty" && /^(?:text|sql)$/.test(getCalleeName(prop["key"]) ?? ""),
+      );
+      const sqlText = isAstNode(textProp) ? extractSqlPreview(textProp["value"]) : null;
+      return sqlText !== null && !SQL_READ_ONLY_RE.test(sqlText) && SQL_WRITE_RE.test(sqlText);
+    }
+    const sqlText = extractSqlPreview(first);
     if (sqlText !== null) {
-      if (SQL_WRITE_RE.test(sqlText)) return true;
       if (SQL_READ_ONLY_RE.test(sqlText)) return false;
+      if (SQL_WRITE_RE.test(sqlText)) return true;
     }
     return lowerFull.startsWith("db.") || lowerFull.startsWith("pool.") || lowerFull.startsWith("client.");
   }
 
-  if (NON_DB_RECEIVERS.has(receiverSeg) || lowerFull.endsWith(".headers.set")) {
+  if (NON_DB_RECEIVERS.has(receiverSeg) || NON_DB_RECEIVER_RE.test(receiverSeg) || lowerFull.endsWith(".headers.set")) {
     return false;
   }
+  if (LLM_CREATE_CHAIN_RE.test(callee)) return false;
+  if (EXTRA_WRITE_NAMES.has(seg)) return true;
 
   if (seg === "set" && !lowerFull.includes(".update") && !lowerFull.includes("db.") && !lowerFull.includes("tx.")) {
     return false;
@@ -260,22 +407,43 @@ function collectExecAliases(ast: unknown): Set<string> {
   return aliases;
 }
 
+function argIsAuthMiddleware(arg: unknown): boolean {
+  const name = getCalleeName(arg);
+  if (name && isAuthName(name)) return true;
+  if (isAstNode(arg) && arg.type === "CallExpression") return isAuthCall(arg["callee"]);
+  return false;
+}
+
+/** Fastify route options: `{ preHandler: [app.authenticate] }`, `{ onRequest: verifyJwt }`. */
+function optionsDeclareAuthHook(arg: unknown): boolean {
+  if (!isAstNode(arg) || arg.type !== "ObjectExpression" || !Array.isArray(arg["properties"])) return false;
+  return arg["properties"].some((prop) => {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty") return false;
+    const key = getCalleeName(prop["key"]) ?? staticStringValue(prop["key"]);
+    if (!key || !/^(?:preHandler|onRequest|preValidation|preParsing)$/.test(key)) return false;
+    const value = prop["value"];
+    const items = isAstNode(value) && value.type === "ArrayExpression" && Array.isArray(value["elements"])
+      ? value["elements"]
+      : [value];
+    return items.some(argIsAuthMiddleware);
+  });
+}
+
 function collectFileRouterAuth(ast: unknown): Set<string> {
   const protectedRouters = new Set<string>();
   walkAst(ast, (node) => {
     if (node.type !== "CallExpression") return;
     const callee = getCalleeName(node["callee"]);
-    if (!callee || !callee.endsWith(".use")) return;
+    if (!callee) return;
     const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
-    const usesAuth = args.some((arg) => {
-      const name = getCalleeName(arg);
-      if (name && isAuthName(name)) return true;
-      if (isAstNode(arg) && arg.type === "CallExpression") {
-        const inner = getCalleeName(arg["callee"]);
-        return inner ? isAuthName(inner) : false;
-      }
-      return false;
-    });
+    let usesAuth = false;
+    if (callee.endsWith(".use")) {
+      usesAuth = args.some(argIsAuthMiddleware);
+    } else if (callee.endsWith(".addHook")) {
+      // Fastify: app.addHook("onRequest", app.authenticate)
+      const hook = staticStringValue(args[0]);
+      usesAuth = hook !== null && /^(?:onRequest|preHandler|preValidation)$/.test(hook) && args.slice(1).some(argIsAuthMiddleware);
+    }
     if (usesAuth) {
       protectedRouters.add(callee.slice(0, callee.lastIndexOf(".")));
     }
@@ -309,15 +477,47 @@ export const vdApp003UnauthApiRoute: Rule = {
   fileTags: ["js-ts"],
   run(ctx): readonly Finding[] {
     const findings: Finding[] = [];
+    const nextMiddlewareAuth = ctx.files.some(
+      (f) => NEXT_MIDDLEWARE_FILE_RE.test(f.path) && MIDDLEWARE_AUTH_SIGNAL_RE.test(f.content),
+    );
+    // Express / Fastify apps usually mount auth once (`app.use("/api", requireAuth, router)`)
+    // in a different file from the router that defines the handlers.
+    const filesWithMountedAuth = new Set<string>();
+    for (const file of ctx.files) {
+      if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || !/\.(?:use|addHook)\s*\(/.test(file.content)) {
+        continue;
+      }
+      const ast = file.getAst();
+      if (ast && collectFileRouterAuth(ast).size > 0) filesWithMountedAuth.add(file.path);
+    }
+
+    /** Auth enforced outside the handler file cannot be proven statically: report it at medium for review. */
+    const push = (input: FindingInput, externalAuth: string | null): void => {
+      findings.push(
+        createFinding(
+          vdApp003UnauthApiRoute,
+          externalAuth
+            ? { ...input, severity: "medium", why: `${input.why} ${externalAuth}` }
+            : input,
+        ),
+      );
+    };
 
     for (const file of ctx.files) {
-      if (!file.tags.has("js-ts") || SKIPPED_FILE_PATH_RE.test(file.path)) continue;
+      if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || isPublicEndpointFile(file.path)) continue;
       const ast = file.getAst();
       if (!ast) continue;
 
       const execAliases = collectExecAliases(ast);
       const svixVerifiedInFile = fileUsesSvixVerify(ast);
       const protectedRouters = collectFileRouterAuth(ast);
+      const nextExternalAuth = nextMiddlewareAuth
+        ? "Next.js middleware performs authentication; confirm its matcher covers this route."
+        : null;
+      const expressExternalAuth =
+        filesWithMountedAuth.size > 0 && !filesWithMountedAuth.has(file.path)
+          ? "Authentication middleware is mounted in another file; confirm it wraps this router."
+          : null;
 
       const functionByName = new Map<string, AstNode>();
       walkAst(ast, (node) => {
@@ -353,10 +553,13 @@ export const vdApp003UnauthApiRoute: Rule = {
               if (isFunctionLike(init)) {
                 appRouterHandlers.push({ method, fn: init, reportNode: item });
               } else if (isAstNode(init) && init.type === "CallExpression") {
-                const wrapperName = getCalleeName(init["callee"]);
-                if (wrapperName && isAuthName(wrapperName)) continue;
+                if (isAuthCall(init["callee"])) continue;
                 const innerFn = Array.isArray(init["arguments"]) ? init["arguments"].find(isFunctionLike) : undefined;
                 if (innerFn) appRouterHandlers.push({ method, fn: innerFn, reportNode: item });
+              } else if (isAstNode(init) && init.type === "Identifier" && typeof init["name"] === "string") {
+                // export const POST = handler;
+                const targetFn = functionByName.get(init["name"]);
+                if (targetFn) appRouterHandlers.push({ method, fn: targetFn, reportNode: item });
               }
             }
           } else if (!decl && Array.isArray(node["specifiers"])) {
@@ -388,8 +591,8 @@ export const vdApp003UnauthApiRoute: Rule = {
             !hasAuthVerification(fn, svixVerifiedInFile)
           ) {
             const loc = getNodeLoc(fn);
-            findings.push(
-              createFinding(vdApp003UnauthApiRoute, {
+            push(
+              {
                 file: file.path,
                 line: loc.line,
                 ...(loc.column !== undefined ? { column: loc.column } : {}),
@@ -397,7 +600,8 @@ export const vdApp003UnauthApiRoute: Rule = {
                 why: "Pages API handler performs write operations without verifying caller authentication or webhook signatures.",
                 remediation:
                   "Verify the caller session/token (e.g., getServerSession, getUser, verifyToken) or webhook signature before executing database or admin writes.",
-              }),
+              },
+              nextExternalAuth,
             );
           }
           return;
@@ -417,19 +621,10 @@ export const vdApp003UnauthApiRoute: Rule = {
           if (args.length < 2) return;
           const routePath = staticStringValue(args[0]);
           if (!routePath || !routePath.startsWith("/")) return;
-          if (SKIPPED_ROUTE_LITERAL_RE.test(routePath)) return;
+          if (isPublicEndpointRoute(routePath)) return;
 
           const trailing = args.slice(1);
-          const hasAuthMiddleware = trailing.some((arg) => {
-            const name = getCalleeName(arg);
-            if (name && isAuthName(name)) return true;
-            if (isAstNode(arg) && arg.type === "CallExpression") {
-              const inner = getCalleeName(arg["callee"]);
-              return inner ? isAuthName(inner) : false;
-            }
-            return false;
-          });
-          if (hasAuthMiddleware) return;
+          if (trailing.some((arg) => argIsAuthMiddleware(arg) || optionsDeclareAuthHook(arg))) return;
 
           for (const arg of trailing) {
             const handlerFn = isFunctionLike(arg)
@@ -440,8 +635,8 @@ export const vdApp003UnauthApiRoute: Rule = {
             if (!handlerFn) continue;
             if (hasWriteOperation(handlerFn, execAliases) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
               const loc = getNodeLoc(node);
-              findings.push(
-                createFinding(vdApp003UnauthApiRoute, {
+              push(
+                {
                   file: file.path,
                   line: loc.line,
                   ...(loc.column !== undefined ? { column: loc.column } : {}),
@@ -449,7 +644,8 @@ export const vdApp003UnauthApiRoute: Rule = {
                   why: `${method.toUpperCase()} route "${routePath}" executes write operations without authentication middleware or session verification.`,
                   remediation:
                     "Attach authentication middleware (such as requireAuth/verifyToken) or validate the user session/webhook signature at the start of the handler.",
-                }),
+                },
+                expressExternalAuth,
               );
               break;
             }
@@ -460,8 +656,8 @@ export const vdApp003UnauthApiRoute: Rule = {
       for (const entry of appRouterHandlers) {
         if (hasWriteOperation(entry.fn, execAliases) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
           const loc = getNodeLoc(entry.reportNode);
-          findings.push(
-            createFinding(vdApp003UnauthApiRoute, {
+          push(
+            {
               file: file.path,
               line: loc.line,
               ...(loc.column !== undefined ? { column: loc.column } : {}),
@@ -469,7 +665,8 @@ export const vdApp003UnauthApiRoute: Rule = {
               why: `API ${entry.method} handler performs write operations without verifying caller authentication or webhook signatures.`,
               remediation:
                 "Call an auth helper (such as auth(), getServerSession(), getUser(), or verifyToken()) and return 401/403 before performing mutations.",
-            }),
+            },
+            nextExternalAuth,
           );
         }
       }

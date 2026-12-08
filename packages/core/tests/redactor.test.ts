@@ -146,6 +146,68 @@ describe("redactSnippet", () => {
     }
   });
 
+  it("keeps header names and dotted/kebab identifiers under a bare `key` field readable (Phase 4)", () => {
+    // Regression: VD-APP-004 CORS snippets rendered as `{ key: "Acce****igin", value: "*" }`.
+    const untouchedCases = [
+      '{ key: "Access-Control-Allow-Origin", value: "*" },',
+      '{ key: "X-Frame-Options", value: "DENY" },',
+      '{ key: "Content-Security-Policy", value: "default-src \'self\'" },',
+      "const item = { key: 'home.hero.title', label: 'Welcome' };",
+    ];
+    for (const line of untouchedCases) {
+      expect(redactSnippet(line)).toBe(line);
+    }
+
+    // A bare `key` holding a random-looking value is still masked.
+    const masked = redactSnippet('const cfg = { key: "q8W3eR7tY2uI9oP4aS6dF1gH5jK0lZ" };');
+    expect(masked).not.toContain("q8W3eR7tY2uI9oP4aS6dF1gH5jK0lZ");
+    // Compound sensitive keys are unaffected by the bare-`key` exception.
+    expect(redactSnippet('const apiKey = "Access-Control-Allow-Origin-Synthetic";')).not.toContain(
+      "Access-Control-Allow-Origin-Synthetic",
+    );
+  });
+
+  it("redacts long single-line snippets in linear time (Phase 4 ReDoS guard)", () => {
+    // Regression: minified-line snippets took 1–81 s (per-match line rescans,
+    // key matching restarted after every `.` / `-`, overlapping regex classes).
+    const repeat = (unit: string, length = 200_000): string => unit.repeat(Math.ceil(length / unit.length));
+    const adversarial = [
+      repeat("token=a "),
+      repeat("x-api-key: "),
+      repeat("apiKey: string | "),
+      repeat("a."),
+      repeat("a-"),
+      repeat("Ab9_-xYz"),
+      repeat("--token=x "),
+      repeat('"token":'),
+      repeat(";Password="),
+      repeat("&token="),
+      "A".repeat(200_000) + "=x",
+      'password = "x a' + "'".repeat(100_000) + '!x"',
+      "Zq8_" + "kR3-pW9_xT2-mN7_".repeat(6_000) + "1234567890".repeat(10_000) + "x",
+    ];
+    for (const input of adversarial) {
+      const started = performance.now();
+      redactSnippet(input);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    }
+  });
+
+  it("still masks assignments after long same-line or preceding-line content", () => {
+    expect(redactSnippet("a.".repeat(100_000) + 'apiKey = "syntheticDottedKey99"')).toMatch(/apiKey = "synt\*\*\*\*ey99"$/);
+    expect(redactSnippet("x=1 ".repeat(50_000) + 'API_SECRET="synthetic_secret_value_99"')).toMatch(
+      /API_SECRET="synt\*\*\*\*e_99"$/,
+    );
+    // Config-line detection (whole value, including `;` and `)`) survives a long previous line.
+    expect(redactSnippet("x".repeat(300) + "\nTOKEN=abc;def)ghi123")).toMatch(/\nTOKEN=abc;\*\*\*\*i123$/);
+    expect(redactSnippet("1.https://user:syntheticDotPass1@host/x")).toBe("1.https://user:synt****ass1@host/x");
+    expect(redactSnippet("obj?.token = 'syntheticObjTok99'")).toBe("obj?.token = 'synt****ok99'");
+    expect(redactSnippet("--api-key=syntheticFlagValue1")).toBe("--api-key=synt****lue1");
+    expect(redactSnippet('os.environ[\\"API_KEY\\"] = \\"syntheticEsc12345\\"')).toBe(
+      'os.environ[\\"API_KEY\\"] = \\"synt****2345\\"',
+    );
+  });
+
   it("is idempotent and handles empty or non-string inputs safely", () => {
     const sample = 'OPENAI_API_KEY=sk-proj-SYNTHETIC0000111122223333 JWT="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SYNTHETIC_SIG_0000"';
     const once = redactSnippet(sample);

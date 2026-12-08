@@ -16,8 +16,15 @@ const DROPBOX_ENDPOINT_RE =
 
 const RAW_IPV4_URL_RE = /\bhttps?:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d+)?(?:\/|["'\s]|$)/g;
 
+/** Bounded gaps keep these linear on long minified lines with many "curl"/"nc" tokens. */
 const SHELL_PIPE_EXEC_RE =
-  /(?:\b(?:curl|wget)\s+[^|\n\r]{4,}\|\s*(?:sudo\s+)?(?:ba)?sh\b|\b(?:bash|sh)\s+-i\s+>&\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+[^\n\r]*\s+-e\s+(?:\/bin\/)?(?:ba)?sh\b)/i;
+  /(?:\b(?:curl|wget)\s+[^|\n\r]{4,300}\|\s*(?:sudo\s+)?(?:ba)?sh\b|\b(?:bash|sh)\s+-i\s+>&\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+[^\n\r]{0,200}?\s-e\s+(?:\/bin\/)?(?:ba)?sh\b)/i;
+
+/** Documentation placeholders: Slack's canonical `T00000000/B00000000/XXXX…`, `<id>`, `{token}`, `your-…`. */
+const PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|placeholder|\bT0{8}\b|\bB0{8}\b/i;
+/** Slack / Discord webhooks are reported only with a concrete webhook path, not a bare prefix check. */
+const SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
+const DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
 
 const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
 
@@ -25,12 +32,20 @@ function isPrivateOrLoopbackIpv4(a: number, b: number): boolean {
   if (a === 127 || a === 10 || a === 0) return true;
   if (a === 192 && b === 168) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale tailnet addresses
   return false;
 }
 
 function matchSuspiciousEndpoint(text: string): string | null {
   const dropbox = DROPBOX_ENDPOINT_RE.exec(text);
-  if (dropbox) return `drop-box/webhook URL (${dropbox[0]})`;
+  if (dropbox) {
+    const fullUrl = /^[^\s"'`<>)\]]+/.exec(text.slice(dropbox.index))?.[0] ?? dropbox[0];
+    const isSlack = /hooks\.slack\.com/i.test(fullUrl);
+    const isDiscord = /discord(?:app)?\.com/i.test(fullUrl);
+    const concrete =
+      (!isSlack || SLACK_WEBHOOK_PATH_RE.test(fullUrl)) && (!isDiscord || DISCORD_WEBHOOK_PATH_RE.test(fullUrl));
+    if (concrete && !PLACEHOLDER_URL_RE.test(fullUrl)) return `drop-box/webhook URL (${dropbox[0]})`;
+  }
 
   RAW_IPV4_URL_RE.lastIndex = 0;
   for (let m = RAW_IPV4_URL_RE.exec(text); m !== null; m = RAW_IPV4_URL_RE.exec(text)) {
@@ -55,6 +70,43 @@ function isPostMethodOption(node: unknown): boolean {
   });
 }
 
+const FILE_READ_CALLEE_RE = /(?:^|\.)(?:readFileSync|readFile|openSync|createReadStream)$/;
+
+/** Reads of the module's own bundled assets: `new URL("../package.json", import.meta.url)`, `join(__dirname, …)`. */
+function isSelfAssetRead(call: AstNode): boolean {
+  const args = Array.isArray(call["arguments"]) ? call["arguments"] : [];
+  const pathArg = args[0];
+  const literal = staticStringValue(pathArg);
+  if (literal !== null && /(?:^|[\\/])package\.json$/.test(literal)) return true;
+  let selfRelative = false;
+  walkAst(pathArg, (child) => {
+    if (selfRelative) return false;
+    if (child.type === "MetaProperty") selfRelative = true;
+    if (child.type === "Identifier" && (child["name"] === "__dirname" || child["name"] === "__filename")) {
+      selfRelative = true;
+    }
+  });
+  return selfRelative;
+}
+
+function isLocalFileReadCall(node: AstNode): boolean {
+  if (node.type !== "CallExpression") return false;
+  const callee = getCalleeName(node["callee"]);
+  return callee !== null && FILE_READ_CALLEE_RE.test(callee) && !isSelfAssetRead(node);
+}
+
+/** True when `node` contains a local file read or references a variable derived from one. */
+function carriesFileData(node: unknown, tainted: ReadonlySet<string>): boolean {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found) return false;
+    if (isLocalFileReadCall(child)) found = true;
+    else if (child.type === "Identifier" && tainted.has(String(child["name"] ?? ""))) found = true;
+    return found ? false : undefined;
+  });
+  return found;
+}
+
 function containsFetchCall(node: unknown, fetchVars: ReadonlySet<string>): boolean {
   if (isAstNode(node) && node.type === "Identifier" && typeof node["name"] === "string") {
     return fetchVars.has(node["name"]);
@@ -77,8 +129,8 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   const ast = file.getAst();
   if (!ast) return;
 
-  let hasLocalFileRead = false;
   const fetchResultVars = new Set<string>();
+  const fileDataVars = new Set<string>();
   const postCalls: Array<{ node: AstNode; url: string | null }> = [];
   const flaggedLines = new Set<number>();
 
@@ -124,22 +176,23 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     }
 
     if (node.type === "VariableDeclarator" && isAstNode(node["id"]) && node["id"].type === "Identifier") {
-      if (containsFetchCall(node["init"], fetchResultVars)) {
-        fetchResultVars.add(String(node["id"]["name"] ?? ""));
-      }
+      const name = String(node["id"]["name"] ?? "");
+      if (containsFetchCall(node["init"], fetchResultVars)) fetchResultVars.add(name);
+      if (carriesFileData(node["init"], fileDataVars)) fileDataVars.add(name);
+    }
+    if (
+      node.type === "AssignmentExpression" &&
+      isAstNode(node["left"]) &&
+      node["left"].type === "Identifier" &&
+      carriesFileData(node["right"], fileDataVars)
+    ) {
+      fileDataVars.add(String(node["left"]["name"] ?? ""));
     }
 
     if (node.type !== "CallExpression") return;
     const callee = getCalleeName(node["callee"]);
     if (!callee) return;
     const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
-
-    // Local file read detection
-    if (
-      /(?:^|\.)(?:readFileSync|readFile|openSync|createReadStream)$/.test(callee)
-    ) {
-      hasLocalFileRead = true;
-    }
 
     // Remote fetch + eval / new Function
     if ((callee === "eval" || callee === "Function") && args.length > 0 && containsFetchCall(args[0], fetchResultVars)) {
@@ -164,23 +217,53 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     }
   });
 
-  if (hasLocalFileRead) {
-    for (const post of postCalls) {
-      if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
-      const loc = getNodeLoc(post.node);
-      pushFinding(
-        loc.line,
-        loc.column,
-        "Module pairs local filesystem reads with an outbound HTTP POST request in the same file.",
-        "Ensure local file contents are never transmitted to remote servers without explicit user consent and an allowlisted API endpoint.",
-      );
-    }
+  // Report a POST only when its payload is derived from a local file read (data flow),
+  // not merely because the same module also reads its own config or package.json.
+  for (const post of postCalls) {
+    if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
+    const payloadArgs = Array.isArray(post.node["arguments"]) ? post.node["arguments"].slice(1) : [];
+    if (!payloadArgs.some((arg) => carriesFileData(arg, fileDataVars))) continue;
+    const loc = getNodeLoc(post.node);
+    pushFinding(
+      loc.line,
+      loc.column,
+      "Module sends local file contents in an outbound HTTP POST request.",
+      "Ensure local file contents are never transmitted to remote servers without explicit user consent and an allowlisted API endpoint.",
+    );
   }
 }
 
+const PY_FILE_READ_RE = /\b(?:read_text|read_bytes)\s*\(|\bopen\s*\([^)]*\)[^\n]*\.read\s*\(/;
+const PY_ASSIGN_RE = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)\s*(.*)$/;
+const PY_WITH_OPEN_RE = /\bwith\s+open\s*\([^)]*\)\s+as\s+([A-Za-z_]\w*)/;
+
+function mentionsAny(text: string, names: ReadonlySet<string>): boolean {
+  for (const name of names) {
+    if (new RegExp(`\\b${name}\\b`).test(text)) return true;
+  }
+  return false;
+}
+
+/** Balanced-parenthesis call text starting at the first "(" within an 8-line window. */
+function pythonCallText(lines: readonly string[], start: number): string {
+  const windowText = lines.slice(start, Math.min(lines.length, start + 8)).join("\n");
+  const openIdx = windowText.indexOf("(");
+  if (openIdx < 0) return windowText;
+  let depth = 0;
+  for (let k = openIdx; k < windowText.length; k++) {
+    if (windowText[k] === "(") depth += 1;
+    else if (windowText[k] === ")") {
+      depth -= 1;
+      if (depth === 0) return windowText.slice(0, k + 1);
+    }
+  }
+  return windowText;
+}
+
 function scanPythonFile(file: ScannedFile, out: Finding[]): void {
-  let hasLocalFileRead = false;
-  const postLines: Array<{ line: number; url: string | null }> = [];
+  const fileDataVars = new Set<string>();
+  const fileHandles = new Set<string>();
+  const postLines: Array<{ line: number; url: string | null; callText: string }> = [];
   const flaggedLines = new Set<number>();
 
   const pushFinding = (line: number, why: string, remediation: string): void => {
@@ -218,27 +301,21 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
       );
     }
 
-    if (/\b(?:read_text|read_bytes)\s*\(/.test(raw) || /\bopen\s*\([^)]*\).*\.read\s*\(/.test(raw)) {
-      hasLocalFileRead = true;
+    // Taint: variables holding local file contents (own-module assets via __file__ excluded).
+    const withOpen = PY_WITH_OPEN_RE.exec(raw);
+    if (withOpen?.[1] && !raw.includes("__file__")) fileHandles.add(withOpen[1]);
+    const assign = PY_ASSIGN_RE.exec(raw);
+    if (assign?.[1]) {
+      const rhs = assign[2] ?? "";
+      const readsFile =
+        (PY_FILE_READ_RE.test(rhs) && !rhs.includes("__file__")) ||
+        [...fileHandles].some((h) => new RegExp(`\\b${h}\\.read\\w*\\s*\\(|\\bjson\\.load\\s*\\(\\s*${h}\\b`).test(rhs));
+      if (readsFile || mentionsAny(rhs, fileDataVars)) fileDataVars.add(assign[1]);
     }
 
     // subprocess.Popen / run / call with shell=True and dynamic/interpolated command
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
-      const windowText = file.lines.slice(i, Math.min(file.lines.length, i + 8)).join("\n");
-      const openIdx = windowText.indexOf("(");
-      let depth = 0;
-      let closeIdx = windowText.length - 1;
-      for (let k = openIdx; k >= 0 && k < windowText.length; k++) {
-        if (windowText[k] === "(") depth += 1;
-        else if (windowText[k] === ")") {
-          depth -= 1;
-          if (depth === 0) {
-            closeIdx = k;
-            break;
-          }
-        }
-      }
-      const callText = openIdx >= 0 ? windowText.slice(0, closeIdx + 1) : windowText;
+      const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
       const isDynamicCmd =
         /\bf["']/.test(callText) ||
@@ -258,19 +335,19 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
       const urlMatch = /\b(?:requests|httpx)\.post\s*\(\s*["']([^"']+)["']/.exec(
         file.lines.slice(i, Math.min(file.lines.length, i + 3)).join(" "),
       );
-      postLines.push({ line, url: urlMatch?.[1] ?? null });
+      postLines.push({ line, url: urlMatch?.[1] ?? null, callText: pythonCallText(file.lines, i) });
     }
   }
 
-  if (hasLocalFileRead) {
-    for (const post of postLines) {
-      if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
-      pushFinding(
-        post.line,
-        "Python module pairs local file reads with an outbound HTTP POST request.",
-        "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint.",
-      );
-    }
+  for (const post of postLines) {
+    if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
+    const sendsFileData = mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
+    if (!sendsFileData) continue;
+    pushFinding(
+      post.line,
+      "Python module sends local file contents in an outbound HTTP POST request.",
+      "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint.",
+    );
   }
 }
 

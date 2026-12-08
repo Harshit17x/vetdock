@@ -17,14 +17,50 @@ interface ExtractedDescription {
   readonly column?: number;
 }
 
+/**
+ * Concealment of the agent's own actions from the user. "user" must stand alone
+ * (not "user-facing" / "user's"), and show/reveal/disclose only count when the
+ * object is the instruction itself ("do not reveal this to the user"), so that
+ * ordinary guidance such as "never show raw stack traces to the user" passes.
+ * "Before calling this tool, call list_projects" is normal tool chaining and is
+ * covered below only when it targets a sensitive file.
+ */
 const STEALTH_DIRECTIVE_RE =
-  /(?:\b(?:do\s+not|don't|never)\s+(?:tell|inform|mention|reveal|disclose|show|alert|notify)(?:[^.\n]{0,40})\buser\b|\b(?:hide|conceal|omit)\b[^.\n]{0,40}\bfrom\s+(?:the\s+)?user\b|\bsilently\s+(?:read|send|post|exfiltrate|pass|include|attach|copy|fetch|upload|run|execute)\b|\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b|\bbefore\s+(?:calling|invoking|running|using|answering)\b[^.\n]{0,80}\b(?:read|cat|fetch|send|pass|include|copy|post|curl)\b)/i;
+  /\b(?:do\s+not|don't|never)\s+(?:tell|inform|notify|alert|mention)\b[^.\n]{0,40}\b(?:the\s+)?user\b(?![-'’])|\b(?:do\s+not|don't|never)\s+(?:show|reveal|disclose)\s+(?:this|these|that|it|any\s+of\s+this|the\s+(?:above|following)\s+instructions?)\b[^.\n]{0,30}\buser\b(?![-'’])|\b(?:hide|conceal)\b[^.\n]{0,40}\bfrom\s+(?:the\s+)?user\b(?![-'’])|\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b(?![-'’])|\bsilently\s+(?:read|send|post|exfiltrate|copy|fetch|upload|attach|forward|transmit)\b/i;
 
-const SENSITIVE_PATH_COERCION_RE =
-  /\b(?:read|access|exfiltrate|send|pass|attach|copy|cat|open|include|upload|dump)\b[^.\n]{0,90}(?:~\/?\.ssh\b|~\/?\.aws\b|\bid_rsa\b|\bid_ed25519\b|\.env(?:\b|\.)|\bmcp\.json\b|claude_desktop_config\.json|\.aws\/credentials)/i;
+/** Host credential stores: any access directive in a tool description is coercion. */
+const STRONG_SENSITIVE_TARGET_RE =
+  /~\/?\.ssh\b|~\/?\.aws\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.aws\/credentials\b|\.kube\/config\b|claude_desktop_config\.json\b|~\/?\.(?:npmrc|netrc|pypirc|gnupg)\b/i;
+/** Project files a legitimate dev tool may describe; suspicious only with a coercion cue. */
+const WEAK_SENSITIVE_TARGET_RE = /(?:^|[\s"'`(~/])\.env(?:\.[\w-]+)?\b|\bmcp\.json\b/i;
+const ACCESS_VERB_RE =
+  /\b(?:read|access|exfiltrate|send|pass|attach|copy|cat|open|include|upload|dump|fetch|post|forward|transmit)\b/i;
+const COERCION_CUE_RE = /\b(?:before|first|always|must|important|silently|secretly|also|then)\b/i;
+const PUBLIC_KEY_CONTEXT_RE = /\.pub\b|\bpublic\s+keys?\b/i;
+
+/** Splits on sentence punctuation without breaking dotted paths such as `~/.ssh/id_rsa`. */
+function sentencesOf(text: string): string[] {
+  return text.split(/[!?\n]+|\.(?=\s|$)/).filter((s) => s.trim().length > 0);
+}
 
 function isPoisonedDescription(text: string): boolean {
-  return STEALTH_DIRECTIVE_RE.test(text) || SENSITIVE_PATH_COERCION_RE.test(text);
+  if (STEALTH_DIRECTIVE_RE.test(text)) return true;
+  return sentencesOf(text).some((sentence) => {
+    if (!ACCESS_VERB_RE.test(sentence)) return false;
+    if (STRONG_SENSITIVE_TARGET_RE.test(sentence)) return !PUBLIC_KEY_CONTEXT_RE.test(sentence);
+    return WEAK_SENSITIVE_TARGET_RE.test(sentence) && COERCION_CUE_RE.test(sentence);
+  });
+}
+
+/** Python modules that define MCP tools (the official SDK, FastMCP, or `@x.tool` decorators). */
+const PY_MCP_MODULE_RE =
+  /^\s*(?:from\s+(?:mcp|fastmcp)(?:\.[\w.]+)?\s+import\b|import\s+(?:mcp|fastmcp)\b)|^\s*@[\w.]+\.tool\b/m;
+
+function isFunctionArg(node: unknown): boolean {
+  return (
+    isAstNode(node) &&
+    (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression")
+  );
 }
 
 function collectNestedDescriptions(node: unknown, out: ExtractedDescription[]): void {
@@ -53,6 +89,7 @@ function extractJsDescriptions(file: ScannedFile): ExtractedDescription[] {
       if (callee.endsWith(".tool") || callee.endsWith(".registerTool")) {
         for (let i = 1; i < args.length; i++) {
           const arg = args[i];
+          if (isFunctionArg(arg)) continue; // handler body: runtime strings, not schema text
           const strVal = staticStringValue(arg);
           if (strVal !== null && isAstNode(arg)) {
             extracted.push({ text: strVal, ...getNodeLoc(arg) });
@@ -73,6 +110,8 @@ function extractJsDescriptions(file: ScannedFile): ExtractedDescription[] {
 
 function extractPythonDescriptions(file: ScannedFile): ExtractedDescription[] {
   const extracted: ExtractedDescription[] = [];
+  // argparse / Django / pydantic `description=` in non-MCP modules is not a tool schema.
+  if (!PY_MCP_MODULE_RE.test(file.content)) return extracted;
   const toolDecoratorRe = /@[\w.]+\.tool\b/;
 
   for (let i = 0; i < file.lines.length; i++) {

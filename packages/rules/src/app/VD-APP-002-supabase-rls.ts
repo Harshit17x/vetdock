@@ -1,4 +1,4 @@
-import type { Finding, Rule, ScannedFile } from "@vetdock/core";
+import type { Finding, Rule, ScannedFile, Severity } from "@vetdock/core";
 import { lineSnippet } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
 
@@ -15,8 +15,34 @@ interface TableDeclaration {
   readonly snippet: string;
 }
 
+interface RlsState {
+  readonly enabled: boolean;
+  readonly displayName: string;
+  readonly file: string;
+  readonly line: number;
+  readonly snippet: string;
+}
+
 const CREATE_TABLE_RE =
-  /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)/i;
+  /^CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)/i;
+
+const DROP_TABLE_RE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?$/i;
+
+/** Only the API-exposed schema matters: Supabase's Data API serves `public` by default. */
+const EXPOSED_SCHEMA = "public";
+
+/** SQL that only makes sense on Supabase (roles, auth helpers, storage schema). */
+const SUPABASE_SQL_SIGNAL_RE =
+  /\bauth\.(?:uid|jwt|role|users)\b|\b(?:TO|FROM)\s+(?:anon|authenticated|service_role)\b|\bstorage\.(?:objects|buckets)\b|\bsupabase_realtime\b/i;
+const SUPABASE_PROJECT_SIGNAL_RE = /@supabase\/|\bSUPABASE_(?:URL|ANON_KEY|SERVICE_ROLE)|\.supabase\.co\b/;
+
+/**
+ * Table names whose rows are private by nature. A public `FOR SELECT ... USING (true)`
+ * policy is reported only for these; `profiles`, `posts`, `products`, … are
+ * commonly world-readable on purpose.
+ */
+const SENSITIVE_TABLE_RE =
+  /(?:^|_)(?:users?|accounts?|customers?|invoices?|payments?|orders?|billing|subscriptions?|transactions?|secrets?|tokens?|api_keys?|credentials?|sessions?|private|admins?|audit_logs?|emails?|addresses|phone_numbers?|medical|health_records?|bank_accounts?|cards?|payouts?|messages?)(?:_|$)/i;
 
 const ALTER_RLS_RE =
   /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b/i;
@@ -38,6 +64,17 @@ function stripSqlCommentsPreservingLines(sql: string): string {
   while (i < chars.length) {
     const ch = chars[i] ?? "";
     const next = chars[i + 1] ?? "";
+
+    // Dollar-quoted bodies ($$ … $$, $fn$ … $fn$) are copied verbatim.
+    if (!inSingleQuote && !inDoubleQuote && ch === "$") {
+      const tag = dollarQuoteTagAt(chars.slice(i, i + 66).join(""));
+      if (tag !== null) {
+        const close = findDollarQuoteClose(chars, i + tag.length, tag);
+        const stop = close === -1 ? chars.length : close + tag.length;
+        for (; i < stop; i++) out.push(chars[i] ?? "");
+        continue;
+      }
+    }
 
     if (!inDoubleQuote && ch === "'") {
       out.push(ch);
@@ -88,6 +125,26 @@ function stripSqlCommentsPreservingLines(sql: string): string {
   return out.join("");
 }
 
+/** Returns `$tag$` / `$$` when `text` starts with a dollar-quote opener. */
+function dollarQuoteTagAt(text: string): string | null {
+  return /^\$(?:[A-Za-z_][A-Za-z0-9_]{0,63})?\$/.exec(text)?.[0] ?? null;
+}
+
+function findDollarQuoteClose(chars: readonly string[], from: number, tag: string): number {
+  for (let k = from; k <= chars.length - tag.length; k++) {
+    if (chars[k] !== "$") continue;
+    let matched = true;
+    for (let t = 1; t < tag.length; t++) {
+      if (chars[k + t] !== tag[t]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return k;
+  }
+  return -1;
+}
+
 function splitSqlStatements(sql: string): SqlStatement[] {
   const cleaned = stripSqlCommentsPreservingLines(sql);
   const statements: SqlStatement[] = [];
@@ -108,6 +165,17 @@ function splitSqlStatements(sql: string): SqlStatement[] {
     }
 
     if (ch === "\n") line += 1;
+
+    if (!inSingle && !inDouble && ch === "$") {
+      const tag = dollarQuoteTagAt(cleaned.slice(i, i + 66));
+      if (tag !== null) {
+        const close = cleaned.indexOf(tag, i + tag.length);
+        const stop = close === -1 ? cleaned.length : close + tag.length;
+        for (let k = i + 1; k < stop; k++) if (cleaned[k] === "\n") line += 1;
+        i = stop - 1;
+        continue;
+      }
+    }
 
     if (!inDouble && ch === "'") {
       if (inSingle && next === "'") {
@@ -149,6 +217,31 @@ function normalizeTableIdent(raw: string): string {
   return parts.join(".");
 }
 
+function schemaOf(normalized: string): string {
+  const dot = normalized.lastIndexOf(".");
+  return dot === -1 ? EXPOSED_SCHEMA : normalized.slice(0, dot);
+}
+
+function bareTableName(normalized: string): string {
+  return normalized.slice(normalized.lastIndexOf(".") + 1);
+}
+
+/**
+ * RLS is Supabase's access-control boundary only when the database is exposed
+ * through the Supabase Data API. Plain Postgres / Prisma migrations without any
+ * Supabase signal are out of scope for this rule.
+ */
+function isSupabaseProject(files: readonly ScannedFile[], sqlFiles: readonly ScannedFile[]): boolean {
+  if (sqlFiles.some((f) => /(?:^|\/)supabase\//i.test(f.path) || SUPABASE_SQL_SIGNAL_RE.test(f.content))) {
+    return true;
+  }
+  return files.some(
+    (f) =>
+      (f.tags.has("js-ts") || f.tags.has("config") || f.tags.has("env")) &&
+      SUPABASE_PROJECT_SIGNAL_RE.test(f.content),
+  );
+}
+
 function isTrivialTrueCondition(expr: string | undefined): boolean {
   if (!expr) return false;
   const compact = expr.replace(/\s+/g, "").replace(/^\(+|\)+$/g, "").toLowerCase();
@@ -184,38 +277,71 @@ function inspectPermissivePolicy(
   if (!match) return;
   const policyName = (match[1] ?? "").replace(/^"+|"+$/g, "");
   const tableName = (match[2] ?? "").replace(/\s+/g, "");
+  const normalizedTable = normalizeTableIdent(tableName);
+  if (schemaOf(normalizedTable) !== EXPOSED_SCHEMA) return;
   const tail = match[3] ?? "";
 
-  const forMatch = /\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b/i.exec(tail);
+  // AS / FOR / TO clauses all precede USING / WITH CHECK; never parse them out of an expression.
+  const exprStart = /\b(?:USING|WITH\s+CHECK)\b/i.exec(tail);
+  const header = exprStart ? tail.slice(0, exprStart.index) : tail;
+
+  // A RESTRICTIVE policy can only narrow access, so `USING (true)` there is a no-op, not a grant.
+  if (/\bAS\s+RESTRICTIVE\b/i.test(header)) return;
+
+  const forMatch = /\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b/i.exec(header);
   const command = (forMatch?.[1] ?? "ALL").toUpperCase();
-  if (command === "SELECT") return;
 
   // In PostgreSQL, omitting TO defaults to PUBLIC.
-  const toMatch = /\bTO\s+([A-Za-z0-9_,"'\s]+?)(?=\s+(?:USING|WITH\s+CHECK)\b|$)/i.exec(tail);
+  const toMatch = /\bTO\s+([\s\S]+)$/i.exec(header);
   const roles = toMatch
     ? (toMatch[1] ?? "")
         .split(",")
         .map((r) => r.trim().replace(/^"+|"+$/g, "").toLowerCase())
+        .filter((r) => r.length > 0)
     : ["public"];
 
   const exposesPublicOrAnon = roles.some((role) => role === "anon" || role === "public");
-  if (!exposesPublicOrAnon) return;
+  const exposesAuthenticated = roles.includes("authenticated");
+  if (!exposesPublicOrAnon && !exposesAuthenticated) return;
 
-  const usingExpr = extractBalancedClause(tail, /\bUSING\b/i);
-  const checkExpr = extractBalancedClause(tail, /\bWITH\s+CHECK\b/i);
+  const usingTrue = isTrivialTrueCondition(extractBalancedClause(tail, /\bUSING\b/i));
+  const checkTrue = isTrivialTrueCondition(extractBalancedClause(tail, /\bWITH\s+CHECK\b/i));
+  const roleList = roles.join(", ");
 
-  if (isTrivialTrueCondition(usingExpr) || isTrivialTrueCondition(checkExpr)) {
-    out.push(
-      createFinding(vdApp002SupabaseRls, {
-        file: file.path,
-        line: stmt.line,
-        snippet: lineSnippet(file, stmt.line),
-        why: `RLS policy "${policyName}" on "${tableName}" grants ${command} access to "${roles.join(", ")}" with an unconditional true check.`,
-        remediation:
-          'Restrict write policies to authenticated users and enforce row ownership checks such as "USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)".',
-      }),
-    );
+  let severity: Severity | null = null;
+  let why = "";
+  if (exposesPublicOrAnon) {
+    if (command === "SELECT") {
+      if (usingTrue && SENSITIVE_TABLE_RE.test(bareTableName(normalizedTable))) {
+        severity = "high";
+        why = `RLS policy "${policyName}" lets "${roleList}" read every row of sensitive table "${tableName}" (USING (true)).`;
+      }
+    } else if (command === "INSERT") {
+      if (checkTrue) {
+        severity = "medium";
+        why = `RLS policy "${policyName}" lets unauthenticated "${roleList}" insert arbitrary rows into "${tableName}" (WITH CHECK (true)).`;
+      }
+    } else if (usingTrue || checkTrue) {
+      severity = "critical";
+      why = `RLS policy "${policyName}" on "${tableName}" grants ${command} access to "${roleList}" with an unconditional true check.`;
+    }
+  } else if ((command === "UPDATE" || command === "DELETE" || command === "ALL") && usingTrue) {
+    severity = "high";
+    why = `RLS policy "${policyName}" lets any signed-in user ${command === "ALL" ? "modify or delete" : command.toLowerCase()} every row of "${tableName}" (USING (true) without an ownership check).`;
   }
+  if (severity === null) return;
+
+  out.push(
+    createFinding(vdApp002SupabaseRls, {
+      file: file.path,
+      line: stmt.line,
+      severity,
+      snippet: lineSnippet(file, stmt.line),
+      why,
+      remediation:
+        'Scope the policy to row ownership, e.g. "USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)", and grant writes to authenticated users only.',
+    }),
+  );
 }
 
 export const vdApp002SupabaseRls: Rule = {
@@ -227,20 +353,50 @@ export const vdApp002SupabaseRls: Rule = {
   fileTags: ["sql"],
   run(ctx): readonly Finding[] {
     const findings: Finding[] = [];
-    const createdTables: TableDeclaration[] = [];
-    const rlsEnabledTables = new Set<string>();
+    // Migrations are applied in lexical (timestamp) order; evaluate them the same way.
+    const sqlFiles = ctx.files
+      .filter((f) => f.tags.has("sql"))
+      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    if (sqlFiles.length === 0 || !isSupabaseProject(ctx.files, sqlFiles)) return findings;
 
-    const sqlFiles = ctx.files.filter((f) => f.tags.has("sql"));
+    const createdTables = new Map<string, TableDeclaration>();
+    const rlsStates = new Map<string, RlsState>();
+
     for (const file of sqlFiles) {
-      const statements = splitSqlStatements(file.content);
-      for (const stmt of statements) {
+      for (const stmt of splitSqlStatements(file.content)) {
         const createMatch = CREATE_TABLE_RE.exec(stmt.text);
         if (createMatch) {
           const rawIdent = (createMatch[1] ?? "").replace(/\s+/g, "");
-          const displayName = rawIdent.replace(/"/g, "");
-          createdTables.push({
-            displayName,
-            normalizedName: normalizeTableIdent(rawIdent),
+          const normalizedName = normalizeTableIdent(rawIdent);
+          if (schemaOf(normalizedName) === EXPOSED_SCHEMA && !createdTables.has(normalizedName)) {
+            createdTables.set(normalizedName, {
+              displayName: rawIdent.replace(/"/g, ""),
+              normalizedName,
+              file: file.path,
+              line: stmt.line,
+              snippet: lineSnippet(file, stmt.line),
+            });
+          }
+          continue;
+        }
+
+        const dropMatch = DROP_TABLE_RE.exec(stmt.text);
+        if (dropMatch) {
+          for (const ident of (dropMatch[1] ?? "").split(",")) {
+            const normalized = normalizeTableIdent(ident.replace(/\s+/g, ""));
+            createdTables.delete(normalized);
+            rlsStates.delete(normalized);
+          }
+          continue;
+        }
+
+        const alterMatch = ALTER_RLS_RE.exec(stmt.text);
+        if (alterMatch) {
+          const rawIdent = (alterMatch[1] ?? "").replace(/\s+/g, "");
+          // Last statement wins: a later ENABLE fixes an earlier DISABLE and vice versa.
+          rlsStates.set(normalizeTableIdent(rawIdent), {
+            enabled: (alterMatch[2] ?? "").toUpperCase() === "ENABLE",
+            displayName: rawIdent.replace(/"/g, ""),
             file: file.path,
             line: stmt.line,
             snippet: lineSnippet(file, stmt.line),
@@ -248,34 +404,17 @@ export const vdApp002SupabaseRls: Rule = {
           continue;
         }
 
-        const alterMatch = ALTER_RLS_RE.exec(stmt.text);
-        if (alterMatch) {
-          const rawIdent = (alterMatch[1] ?? "").replace(/\s+/g, "");
-          const normalized = normalizeTableIdent(rawIdent);
-          const action = (alterMatch[2] ?? "").toUpperCase();
-          if (action === "ENABLE") {
-            rlsEnabledTables.add(normalized);
-          } else {
-            rlsEnabledTables.delete(normalized);
-            findings.push(
-              createFinding(vdApp002SupabaseRls, {
-                file: file.path,
-                line: stmt.line,
-                snippet: lineSnippet(file, stmt.line),
-                why: `Row Level Security is explicitly disabled on table "${rawIdent.replace(/"/g, "")}".`,
-                remediation: `Enable Row Level Security with "ALTER TABLE ${rawIdent} ENABLE ROW LEVEL SECURITY;" and define explicit least-privilege policies.`,
-              }),
-            );
-          }
-          continue;
-        }
-
         inspectPermissivePolicy(file, stmt, findings);
       }
     }
 
-    for (const table of createdTables) {
-      if (!rlsEnabledTables.has(table.normalizedName)) {
+    // One finding per table, at the statement that leaves it unprotected.
+    for (const table of createdTables.values()) {
+      const state = rlsStates.get(table.normalizedName);
+      if (state?.enabled) continue;
+      if (state) {
+        findings.push(disabledRlsFinding(state));
+      } else {
         findings.push(
           createFinding(vdApp002SupabaseRls, {
             file: table.file,
@@ -287,7 +426,23 @@ export const vdApp002SupabaseRls: Rule = {
         );
       }
     }
+    // Tables created outside the scanned migrations but explicitly left with RLS disabled.
+    for (const [name, state] of rlsStates) {
+      if (!state.enabled && !createdTables.has(name) && schemaOf(name) === EXPOSED_SCHEMA) {
+        findings.push(disabledRlsFinding(state));
+      }
+    }
 
     return findings;
   },
 };
+
+function disabledRlsFinding(state: RlsState): Finding {
+  return createFinding(vdApp002SupabaseRls, {
+    file: state.file,
+    line: state.line,
+    snippet: state.snippet,
+    why: `Row Level Security is explicitly disabled on table "${state.displayName}".`,
+    remediation: `Enable Row Level Security with "ALTER TABLE ${state.displayName} ENABLE ROW LEVEL SECURITY;" and define explicit least-privilege policies.`,
+  });
+}

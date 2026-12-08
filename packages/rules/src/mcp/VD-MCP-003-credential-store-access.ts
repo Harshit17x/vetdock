@@ -11,28 +11,35 @@ import {
 import { createFinding } from "../utils/findings.js";
 
 const CREDENTIAL_PATH_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
-  { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+/i },
+  { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b)/i },
   { label: "AWS credentials store", re: /(?:^|[~/"'\\])\.aws\/credentials\b/i },
   { label: "Kubernetes kubeconfig", re: /(?:^|[~/"'\\])\.kube\/config\b/i },
   { label: "GPG keyring directory", re: /(?:^|[~/"'\\])\.gnupg(?:\/|\\|$)/i },
   { label: "npm credentials file", re: /(?:^|[~/"'\\])\.npmrc\b/i },
   { label: "PyPI credentials file", re: /(?:^|[~/"'\\])\.pypirc\b/i },
   { label: "netrc credentials file", re: /(?:^|[~/"'\\])\.netrc\b/i },
-  { label: "Browser credential database", re: /(?:Chrome|Chromium|Firefox|Brave|Edge).*?(?:Login Data|Cookies|logins\.json|key4\.db|cookies\.sqlite)/i },
+  {
+    // Path-shaped and bounded: "Edge cookies are cleared on logout" is prose, not a profile path,
+    // and an unbounded `.*?` rescans the line for every "edge" in "knowledge"/"acknowledge".
+    label: "Browser credential database",
+    re: /\b(?:Google[\\/]Chrome|Chromium|Mozilla[\\/]Firefox|Firefox|BraveSoftware|Brave-Browser|Microsoft[\\/]Edge)[\\/][^"'\n]{0,160}?[\\/](?:Login Data|Cookies|logins\.json|key4\.db|cookies\.sqlite)\b/i,
+  },
   {
     label: "macOS Keychain credential lookup",
     re: /\bsecurity(?:\s+|["']\s*,\s*["'])(?:find-generic-password|find-internet-password|dump-keychain)\b/i,
   },
 ];
 
-const SPLIT_PATH_PAIRS: ReadonlyArray<readonly [string, string, string]> = [
-  [".ssh", "id_", "SSH private key"],
-  [".aws", "credentials", "AWS credentials store"],
-  [".kube", "config", "Kubernetes kubeconfig"],
-  ["security", "find-generic-password", "macOS Keychain credential lookup"],
-  ["security", "find-internet-password", "macOS Keychain credential lookup"],
-  ["security", "dump-keychain", "macOS Keychain credential lookup"],
+/** Exact path segments / argv elements: `path.join(homedir(), ".ssh", "id_rsa")`, `execFile("security", [...])`. */
+const SPLIT_PATH_PAIRS: ReadonlyArray<readonly [RegExp, RegExp, string]> = [
+  [/^\.ssh$/, /^id_[a-z0-9_]+$/i, "SSH private key"],
+  [/^\.aws$/, /^credentials$/, "AWS credentials store"],
+  [/^\.kube$/, /^config$/, "Kubernetes kubeconfig"],
+  [/^security$/, /^(?:find-generic-password|find-internet-password|dump-keychain)$/, "macOS Keychain credential lookup"],
 ];
+
+/** Array-method chains that narrow env iteration to an explicit prefix or name. */
+const FILTERING_METHODS: ReadonlySet<string> = new Set(["filter", "find", "findIndex", "some", "every"]);
 
 function matchCredentialPath(text: string): string | null {
   for (const { label, re } of CREDENTIAL_PATH_PATTERNS) {
@@ -68,6 +75,27 @@ function isSerializedEnvObject(ancestors: readonly AstNode[]): boolean {
     const callee = getCalleeName(grandparent["callee"]);
     return callee === "JSON.stringify";
   }
+  return false;
+}
+
+function isImmediatelyFiltered(call: AstNode, ancestors: readonly AstNode[]): boolean {
+  const parent = ancestors[ancestors.length - 1];
+  if (!parent || (parent.type !== "MemberExpression" && parent.type !== "OptionalMemberExpression")) return false;
+  if (parent["object"] !== call) return false;
+  const prop = parent["property"];
+  return isAstNode(prop) && prop.type === "Identifier" && FILTERING_METHODS.has(String(prop["name"] ?? ""));
+}
+
+/** `const childEnv = Object.assign({}, process.env, {...})` / `{ env: Object.assign(...) }` builds a subprocess env. */
+function isChildEnvConstruction(ancestors: readonly AstNode[]): boolean {
+  if (isSpawnEnvOption(ancestors)) return true;
+  const parent = ancestors[ancestors.length - 1];
+  if (!parent) return false;
+  if (parent.type === "VariableDeclarator" && isAstNode(parent["id"])) {
+    return /env/i.test(String(parent["id"]["name"] ?? ""));
+  }
+  if (parent.type === "ObjectProperty") return getCalleeName(parent["key"]) === "env";
+  if (parent.type === "AssignmentExpression") return /env$/i.test(getCalleeName(parent["left"]) ?? "");
   return false;
 }
 
@@ -126,9 +154,9 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
         }
       }
       if (flatArgs.length >= 2) {
-        const joined = flatArgs.join("/");
+        const segments = flatArgs.flatMap((arg) => arg.split(/[\\/]+/)).filter((seg) => seg.length > 0);
         for (const [partA, partB, label] of SPLIT_PATH_PAIRS) {
-          if (joined.includes(partA) && joined.includes(partB)) {
+          if (segments.some((seg) => partA.test(seg)) && segments.some((seg) => partB.test(seg))) {
             flagLine(
               node,
               `Code accesses host credential store (${label}).`,
@@ -140,12 +168,11 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
       }
 
       // Bulk process.env serialization: JSON.stringify(process.env), Object.entries(process.env), etc.
+      // Object.keys() exposes only names; a `.filter(...)` chain narrows to an explicit prefix.
       if (
-        (callee === "JSON.stringify" ||
-          callee === "Object.entries" ||
-          callee === "Object.keys" ||
-          callee === "Object.values") &&
-        args.some((arg) => isProcessEnv(arg))
+        (callee === "JSON.stringify" || callee === "Object.entries" || callee === "Object.values") &&
+        args.some((arg) => isProcessEnv(arg)) &&
+        !(callee !== "JSON.stringify" && isImmediatelyFiltered(node, ancestors))
       ) {
         flagLine(
           node,
@@ -155,7 +182,11 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
         return;
       }
 
-      if (callee === "Object.assign" && args.slice(1).some((arg) => isProcessEnv(arg))) {
+      if (
+        callee === "Object.assign" &&
+        args.slice(1).some((arg) => isProcessEnv(arg)) &&
+        !isChildEnvConstruction(ancestors)
+      ) {
         flagLine(
           node,
           'Bulk copy of "process.env" via "Object.assign()" can leak unrelated host secrets.',
@@ -177,6 +208,15 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     }
   });
 }
+
+/**
+ * The whole os.environ mapping serialized, printed (stdout is the MCP stdio
+ * channel), or sent as a request payload. `env = dict(os.environ)` /
+ * `os.environ.copy()` for a subprocess `env=` argument is the standard idiom
+ * and is not reported.
+ */
+const PY_ENV_DUMP_RE =
+  /\b(?:json\.dumps?|yaml\.(?:safe_)?dump|pickle\.dumps?|str|repr|print|pprint)\s*\(\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))|\b(?:json|data|params|body|payload|content)\s*=\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))/;
 
 function scanPythonFile(file: ScannedFile, out: Finding[]): void {
   for (let i = 0; i < file.lines.length; i++) {
@@ -200,11 +240,7 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
       continue;
     }
 
-    if (
-      /\b(?:dict\s*\(\s*os\.environ\s*\)|json\.dumps\s*\(\s*(?:dict\s*\(\s*)?os\.environ\b|list\s*\(\s*os\.environ\.items\s*\(\s*\)\s*\))/i.test(
-        raw,
-      )
-    ) {
+    if (PY_ENV_DUMP_RE.test(raw)) {
       out.push(
         createFinding(vdMcp003CredentialStoreAccess, {
           file: file.path,

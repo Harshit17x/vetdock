@@ -8,9 +8,13 @@ import { getCalleeName, getPropertyKeyName, isAstNode, staticStringValue, walkAs
 
 const TOKENS_PER_CHAR_DIVISOR = 3.8;
 
-const JS_MCP_IMPORT_RE = /(?:@modelcontextprotocol\/sdk|fastmcp|mcp\/server)/i;
-const PY_MCP_IMPORT_RE =
-  /^\s*(?:from\s+(?:mcp(?:\.[\w.]+)?|fastmcp)\s+import\b|import\s+(?:mcp(?:\.[\w.]+)?|fastmcp)\b)/m;
+/** Server-side MCP SDK entry points. Client imports (`@modelcontextprotocol/sdk/client/…`) do not count. */
+const JS_MCP_SERVER_MODULE_RE = /^(?:@modelcontextprotocol\/sdk\/server(?:\/|$)|fastmcp$|mcp-framework$|@modelcontextprotocol\/sdk$)/;
+const JS_MCP_SERVER_CLASSES: ReadonlySet<string> = new Set(["McpServer", "FastMCP"]);
+/** Official Python SDK server modules or the FastMCP package. */
+const PY_MCP_SERVER_IMPORT_RE =
+  /^\s*(?:from\s+(?:mcp\.server(?:\.[\w.]+)?|fastmcp(?:\.[\w.]+)?)\s+import\b|import\s+(?:mcp\.server|fastmcp)\b)/m;
+const PY_ANY_MCP_IMPORT_RE = /^\s*(?:from\s+mcp(?:\.[\w.]+)?\s+import\b|import\s+mcp\b)/m;
 const PY_TOOL_DECORATOR_RE = /^([ \t]*)@[\w.]+\.tool(?:\(([^)]*)\))?[ \t]*$/gm;
 
 export interface FileContextRotEstimate {
@@ -19,16 +23,35 @@ export interface FileContextRotEstimate {
   readonly toolCount: number;
   readonly schemaChars: number;
   readonly estimatedTokens: number;
+  /** 1-indexed line of the first tool registration, when known. */
+  readonly firstToolLine?: number;
 }
 
+const NOT_MCP = (file: string): FileContextRotEstimate => ({
+  file,
+  isMcpServer: false,
+  toolCount: 0,
+  schemaChars: 0,
+  estimatedTokens: 0,
+});
+
+/**
+ * Source text of a schema argument with indentation and line breaks collapsed:
+ * the model receives serialized JSON, not the author's formatting.
+ */
 function astNodeSlice(content: string, node: unknown): string {
   if (!isAstNode(node)) return "";
   const start = node["start"];
   const end = node["end"];
   if (typeof start === "number" && typeof end === "number" && end > start) {
-    return content.slice(start, end);
+    return content.slice(start, end).replace(/\s+/g, " ");
   }
   return "";
+}
+
+function nodeLine(node: AstNode): number | undefined {
+  const line = node.loc?.start.line;
+  return typeof line === "number" && line >= 1 ? line : undefined;
 }
 
 function isFunctionNode(node: unknown): boolean {
@@ -40,33 +63,37 @@ function isFunctionNode(node: unknown): boolean {
   );
 }
 
-function isJsMcpServerFile(file: ScannedFile, ast: unknown): boolean {
-  if (JS_MCP_IMPORT_RE.test(file.content)) return true;
+/** An ESM import / CommonJS require of a server SDK module, or `new McpServer(…)` / `new FastMCP(…)`. */
+function isJsMcpServerFile(ast: unknown): boolean {
   let detected = false;
   walkAst(ast, (node) => {
     if (detected) return false;
-    if (node.type === "NewExpression") {
+    if (node.type === "ImportDeclaration") {
+      const source = staticStringValue(node["source"]);
+      if (source !== null && JS_MCP_SERVER_MODULE_RE.test(source)) detected = true;
+    } else if (node.type === "CallExpression" && getCalleeName(node["callee"]) === "require") {
+      const source = Array.isArray(node["arguments"]) ? staticStringValue(node["arguments"][0]) : null;
+      if (source !== null && JS_MCP_SERVER_MODULE_RE.test(source)) detected = true;
+    } else if (node.type === "NewExpression") {
       const callee = getCalleeName(node["callee"]);
-      if (callee === "McpServer" || callee === "Server" || callee === "FastMCP") {
-        // Require MCP-style object/tool registration if not explicitly imported.
-        if (callee === "McpServer" || callee === "FastMCP") {
-          detected = true;
-          return false;
-        }
-      }
+      if (callee !== null && JS_MCP_SERVER_CLASSES.has(callee)) detected = true;
     }
+    return detected ? false : undefined;
   });
   return detected;
 }
 
 function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
   const ast = file.getAst();
-  if (!ast || !isJsMcpServerFile(file, ast)) {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
-  }
+  if (!ast || !isJsMcpServerFile(ast)) return NOT_MCP(file.path);
 
   let toolCount = 0;
   let schemaChars = 0;
+  let firstToolLine: number | undefined;
+  const noteTool = (node: AstNode): void => {
+    toolCount += 1;
+    firstToolLine ??= nodeLine(node);
+  };
 
   walkAst(ast, (node) => {
     if (node.type !== "CallExpression") return;
@@ -76,7 +103,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
 
     // server.tool(name, description?, schema?, handler) / server.registerTool(...)
     if (callee.endsWith(".tool") || callee.endsWith(".registerTool")) {
-      toolCount += 1;
+      noteTool(node);
       const schemaArgs = args.filter((arg) => !isFunctionNode(arg));
       for (const arg of schemaArgs) {
         schemaChars += astNodeSlice(file.content, arg).length;
@@ -86,7 +113,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
 
     // FastMCP: server.addTool({ name, description, parameters, execute })
     if (callee.endsWith(".addTool") && isAstNode(args[0]) && args[0].type === "ObjectExpression") {
-      toolCount += 1;
+      noteTool(node);
       const props = Array.isArray(args[0]["properties"]) ? args[0]["properties"] : [];
       for (const prop of props) {
         if (!isAstNode(prop)) continue;
@@ -107,7 +134,7 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
             if (isAstNode(val) && val.type === "ArrayExpression" && Array.isArray(val["elements"])) {
               for (const el of val["elements"]) {
                 if (isAstNode(el)) {
-                  toolCount += 1;
+                  noteTool(el);
                   schemaChars += astNodeSlice(file.content, el).length;
                 }
               }
@@ -119,46 +146,63 @@ function estimateJsMcpFile(file: ScannedFile): FileContextRotEstimate {
   });
 
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
-  return { file: file.path, isMcpServer: true, toolCount, schemaChars, estimatedTokens };
+  return {
+    file: file.path,
+    isMcpServer: true,
+    toolCount,
+    schemaChars,
+    estimatedTokens,
+    ...(firstToolLine !== undefined ? { firstToolLine } : {}),
+  };
 }
 
-function extractPythonFunctionBlock(lines: readonly string[], startLineIdx: number): string {
+/**
+ * The parts of a decorated Python tool the SDK turns into its schema: the
+ * `def` signature (parameter names / annotations) and the docstring. The
+ * function body is never sent to the model and is excluded.
+ */
+function extractPythonToolSchemaText(lines: readonly string[], defIdx: number): string {
+  const first = (lines[defIdx] ?? "").trim();
+  if (!/^(?:async\s+)?def\s+/.test(first)) return "";
   const collected: string[] = [];
-  let inDocstring = false;
-  let quoteToken = "";
 
-  for (let i = startLineIdx; i < lines.length; i++) {
+  let i = defIdx;
+  let depth = 0;
+  for (; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    const trimmed = line.trim();
-    if (i === startLineIdx && !/^(?:async\s+)?def\s+/.test(trimmed)) break;
-    collected.push(line);
-
-    if (trimmed.includes('"""') || trimmed.includes("'''")) {
-      const token = trimmed.includes('"""') ? '"""' : "'''";
-      const occurrences = trimmed.split(token).length - 1;
-      if (!inDocstring && occurrences === 1) {
-        inDocstring = true;
-        quoteToken = token;
-      } else if (inDocstring && token === quoteToken && occurrences >= 1) {
-        break;
-      } else if (!inDocstring && occurrences >= 2) {
-        break;
-      }
-    } else if (i > startLineIdx && !inDocstring && !/^\s/.test(line) && trimmed.length > 0) {
-      break;
+    collected.push(line.trim());
+    for (const ch of line) {
+      if (ch === "(") depth += 1;
+      else if (ch === ")" && depth > 0) depth -= 1;
     }
+    if (depth === 0 && line.replace(/#.*$/, "").trim().endsWith(":")) break;
   }
 
-  return collected.join("\n");
+  let j = i + 1;
+  while (j < lines.length && (lines[j] ?? "").trim().length === 0) j += 1;
+  const docStart = (lines[j] ?? "").trim();
+  const quote = docStart.startsWith('"""') ? '"""' : docStart.startsWith("'''") ? "'''" : null;
+  if (quote) {
+    for (let k = j; k < lines.length; k++) {
+      const line = (lines[k] ?? "").trim();
+      collected.push(line);
+      const closes = k === j ? line.slice(3).includes(quote) : line.includes(quote);
+      if (closes) break;
+    }
+  }
+  return collected.join(" ");
 }
 
 function estimatePythonMcpFile(file: ScannedFile): FileContextRotEstimate {
-  if (!PY_MCP_IMPORT_RE.test(file.content)) {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
-  }
+  PY_TOOL_DECORATOR_RE.lastIndex = 0;
+  const hasToolDecorators = PY_TOOL_DECORATOR_RE.test(file.content);
+  const isServer =
+    PY_MCP_SERVER_IMPORT_RE.test(file.content) || (hasToolDecorators && PY_ANY_MCP_IMPORT_RE.test(file.content));
+  if (!isServer) return NOT_MCP(file.path);
 
   let toolCount = 0;
   let schemaChars = 0;
+  let firstToolLine: number | undefined;
 
   PY_TOOL_DECORATOR_RE.lastIndex = 0;
   for (let m = PY_TOOL_DECORATOR_RE.exec(file.content); m !== null; m = PY_TOOL_DECORATOR_RE.exec(file.content)) {
@@ -166,12 +210,13 @@ function estimatePythonMcpFile(file: ScannedFile): FileContextRotEstimate {
     const decArgs = m[2] ?? "";
     schemaChars += decArgs.length;
     const lineIdx = file.content.slice(0, m.index).split(/\r?\n/).length - 1;
+    firstToolLine ??= lineIdx + 1;
     // Skip any stacked decorators until `def` / `async def`
     let defIdx = lineIdx + 1;
     while (defIdx < file.lines.length && (file.lines[defIdx] ?? "").trim().startsWith("@")) {
       defIdx += 1;
     }
-    schemaChars += extractPythonFunctionBlock(file.lines, defIdx).length;
+    schemaChars += extractPythonToolSchemaText(file.lines, defIdx).length;
   }
 
   // Handle mcp.add_tool(...) calls if used instead of decorators
@@ -182,24 +227,27 @@ function estimatePythonMcpFile(file: ScannedFile): FileContextRotEstimate {
   }
 
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
-  return { file: file.path, isMcpServer: true, toolCount, schemaChars, estimatedTokens };
+  return {
+    file: file.path,
+    isMcpServer: true,
+    toolCount,
+    schemaChars,
+    estimatedTokens,
+    ...(firstToolLine !== undefined ? { firstToolLine } : {}),
+  };
 }
 
 function estimateJsonMcpManifest(file: ScannedFile): FileContextRotEstimate {
-  if (!file.path.toLowerCase().endsWith(".json")) {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
-  }
+  if (!file.path.toLowerCase().endsWith(".json")) return NOT_MCP(file.path);
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(file.content);
   } catch {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
+    return NOT_MCP(file.path);
   }
 
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
-  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return NOT_MCP(file.path);
 
   const rec = parsed as Record<string, unknown>;
   const hasMcpServers = typeof rec["mcpServers"] === "object" && rec["mcpServers"] !== null;
@@ -216,9 +264,8 @@ function estimateJsonMcpManifest(file: ScannedFile): FileContextRotEstimate {
     }
   }
 
-  if (!hasMcpServers && toolsList.length === 0) {
-    return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
-  }
+  // A client config (`mcpServers` launch commands only) carries no schemas to measure.
+  if (toolsList.length === 0) return NOT_MCP(file.path);
 
   let schemaChars = 0;
   for (const tool of toolsList) {
@@ -239,7 +286,7 @@ export function estimateFileContextRot(file: ScannedFile): FileContextRotEstimat
   if (file.tags.has("js-ts")) return estimateJsMcpFile(file);
   if (file.tags.has("python")) return estimatePythonMcpFile(file);
   if (file.tags.has("mcp-manifest")) return estimateJsonMcpManifest(file);
-  return { file: file.path, isMcpServer: false, toolCount: 0, schemaChars: 0, estimatedTokens: 0 };
+  return NOT_MCP(file.path);
 }
 
 export function analyzeContextRot(

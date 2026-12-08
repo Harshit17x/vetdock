@@ -10,6 +10,14 @@ import {
   type AstNode,
 } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
+import { isTestOrFixturePath } from "../utils/paths.js";
+
+/*
+ * Without Access-Control-Allow-Credentials: true, browsers never attach cookies
+ * or HTTP auth to cross-origin requests, so "*" and an echoed Origin are both
+ * equivalent to a public, unauthenticated API. Every finding below therefore
+ * requires credentials to be enabled alongside the permissive origin.
+ */
 
 const ALLOW_ORIGIN_HEADER = "access-control-allow-origin";
 const ALLOW_CREDS_HEADER = "access-control-allow-credentials";
@@ -102,6 +110,47 @@ function scopeHasOriginAllowlistCheck(scopeNode: object, originVars: ReadonlySet
   return hasGuard;
 }
 
+/**
+ * `origin: (origin, cb) => cb(null, true)` / `origin(o, cb) { cb(null, o) }` with no
+ * branching: the cors package then reflects every origin.
+ */
+function isAllowAllOriginCallback(node: unknown): boolean {
+  if (!isAstNode(node)) return false;
+  const fn = node;
+  if (
+    fn.type !== "ArrowFunctionExpression" &&
+    fn.type !== "FunctionExpression" &&
+    fn.type !== "ObjectMethod"
+  ) {
+    return false;
+  }
+  const params = Array.isArray(fn["params"]) ? fn["params"] : [];
+  const originParam = isAstNode(params[0]) && typeof params[0]["name"] === "string" ? params[0]["name"] : null;
+  const cbParam = isAstNode(params[1]) && typeof params[1]["name"] === "string" ? params[1]["name"] : null;
+  if (!cbParam) return false;
+
+  let branches = false;
+  let allowsAll = false;
+  walkAst(fn["body"], (child) => {
+    if (
+      child.type === "IfStatement" ||
+      child.type === "ConditionalExpression" ||
+      child.type === "LogicalExpression" ||
+      child.type === "SwitchStatement"
+    ) {
+      branches = true;
+    }
+    if (child.type === "CallExpression" && getCalleeName(child["callee"]) === cbParam) {
+      const args = Array.isArray(child["arguments"]) ? child["arguments"] : [];
+      const second = args[1];
+      const echoesOrigin =
+        isAstNode(second) && second.type === "Identifier" && originParam !== null && second["name"] === originParam;
+      if (isTrueValue(second) || isWildcardOrigin(second) || echoesOrigin) allowsAll = true;
+    }
+  });
+  return allowsAll && !branches;
+}
+
 function isFunctionBoundary(node: AstNode): boolean {
   return (
     node.type === "FunctionDeclaration" ||
@@ -164,6 +213,7 @@ function inspectKeyValHeaderArray(arr: AstNode, file: ScannedFile, out: Finding[
 function inspectHeaderObject(obj: AstNode, file: ScannedFile, originVars: ReadonlySet<string>, hasAllowlist: boolean, out: Finding[]): void {
   const props = Array.isArray(obj["properties"]) ? obj["properties"] : [];
   let wildcardOriginNode: AstNode | null = null;
+  let reflectedOriginNode: AstNode | null = null;
   let credsTrueNode: AstNode | null = null;
 
   for (const prop of props) {
@@ -175,22 +225,26 @@ function inspectHeaderObject(obj: AstNode, file: ScannedFile, originVars: Readon
       if (isWildcardOrigin(prop["value"])) {
         wildcardOriginNode = prop;
       } else if (isOriginHeaderAccess(prop["value"], originVars) && !hasAllowlist) {
-        const loc = getNodeLoc(prop);
-        out.push(
-          createFinding(vdApp004WildcardCors, {
-            file: file.path,
-            line: loc.line,
-            ...(loc.column !== undefined ? { column: loc.column } : {}),
-            snippet: lineSnippet(file, loc.line),
-            why: "Request Origin header is reflected directly into Access-Control-Allow-Origin without an allowlist check.",
-            remediation:
-              "Validate the incoming Origin header against a strict allowlist of trusted origins before echoing it back.",
-          }),
-        );
+        reflectedOriginNode = prop;
       }
     } else if (key === ALLOW_CREDS_HEADER && isTrueValue(prop["value"])) {
       credsTrueNode = prop;
     }
+  }
+
+  if (reflectedOriginNode && credsTrueNode) {
+    const loc = getNodeLoc(reflectedOriginNode);
+    out.push(
+      createFinding(vdApp004WildcardCors, {
+        file: file.path,
+        line: loc.line,
+        ...(loc.column !== undefined ? { column: loc.column } : {}),
+        snippet: lineSnippet(file, loc.line),
+        why: "Request Origin header is reflected into Access-Control-Allow-Origin with credentials enabled and no allowlist check.",
+        remediation:
+          "Validate the incoming Origin header against a strict allowlist of trusted origins before echoing it back.",
+      }),
+    );
   }
 
   if (wildcardOriginNode && credsTrueNode) {
@@ -233,7 +287,7 @@ function inspectCorsCall(call: AstNode, file: ScannedFile, originVars: ReadonlyS
     if (key === "credentials" && isTrueValue(prop["value"])) {
       credsTrue = true;
     } else if (key === "origin") {
-      if (isTrueValue(prop["value"]) || isWildcardOrigin(prop["value"])) {
+      if (isTrueValue(prop["value"]) || isWildcardOrigin(prop["value"]) || isAllowAllOriginCallback(prop["value"])) {
         originProp = prop;
       } else if (isOriginHeaderAccess(prop["value"], originVars) && !hasAllowlist) {
         reflectsOrigin = true;
@@ -241,8 +295,14 @@ function inspectCorsCall(call: AstNode, file: ScannedFile, originVars: ReadonlyS
       }
     }
   }
+  // origin(origin, cb) { cb(null, true) } written as an object method.
+  for (const prop of optionsObj["properties"]) {
+    if (isAstNode(prop) && prop.type === "ObjectMethod" && getCalleeName(prop["key"]) === "origin" && isAllowAllOriginCallback(prop)) {
+      originProp = prop;
+    }
+  }
 
-  if (reflectsOrigin && originProp) {
+  if (reflectsOrigin && originProp && credsTrue) {
     const loc = getNodeLoc(originProp);
     out.push(
       createFinding(vdApp004WildcardCors, {
@@ -250,7 +310,7 @@ function inspectCorsCall(call: AstNode, file: ScannedFile, originVars: ReadonlyS
         line: loc.line,
         ...(loc.column !== undefined ? { column: loc.column } : {}),
         snippet: lineSnippet(file, loc.line),
-        why: "CORS origin reflects the request Origin header without an allowlist check.",
+        why: "CORS origin reflects the request Origin header with credentials enabled and no allowlist check.",
         remediation: "Pass an explicit array of allowed origins or validate the origin against a trusted allowlist.",
       }),
     );
@@ -262,7 +322,7 @@ function inspectCorsCall(call: AstNode, file: ScannedFile, originVars: ReadonlyS
         line: loc.line,
         ...(loc.column !== undefined ? { column: loc.column } : {}),
         snippet: lineSnippet(file, loc.line),
-        why: "CORS middleware enables credentials alongside permissive origin reflection or wildcard ('origin: true' / '*').",
+        why: "CORS middleware enables credentials alongside an allow-all origin ('origin: true', '*', or a callback that accepts every origin).",
         remediation:
           "Configure an explicit allowlist of trusted origins in cors({ origin: ['https://app.example.com'], credentials: true }).",
       }),
@@ -350,6 +410,7 @@ export const vdApp004WildcardCors: Rule = {
     const findings: Finding[] = [];
 
     for (const file of ctx.files) {
+      if (isTestOrFixturePath(file.path)) continue;
       if (!file.tags.has("js-ts")) {
         scanJsonConfigForCors(file, findings);
         continue;
@@ -372,8 +433,16 @@ export const vdApp004WildcardCors: Rule = {
 
       const scopeHeaderSets = new WeakMap<
         object,
-        { wildcardLine: number | null; credsTrue: boolean }
+        { wildcardLine: number | null; reflectLoc: { line: number; column?: number } | null; credsTrue: boolean }
       >();
+      const stateFor = (scope: object) => {
+        let state = scopeHeaderSets.get(scope);
+        if (!state) {
+          state = { wildcardLine: null, reflectLoc: null, credsTrue: false };
+          scopeHeaderSets.set(scope, state);
+        }
+        return state;
+      };
 
       walkAst(ast, (node, ancestors) => {
         const scope = enclosingScope(ancestors, ast);
@@ -399,27 +468,12 @@ export const vdApp004WildcardCors: Rule = {
             const headerName = staticStringValue(args[0])?.toLowerCase();
             if (headerName === ALLOW_ORIGIN_HEADER) {
               if (isWildcardOrigin(args[1])) {
-                const state = scopeHeaderSets.get(scope) ?? { wildcardLine: null, credsTrue: false };
-                state.wildcardLine = getNodeLoc(node).line;
-                scopeHeaderSets.set(scope, state);
+                stateFor(scope).wildcardLine = getNodeLoc(node).line;
               } else if (isOriginHeaderAccess(args[1], originVars) && !hasAllowlist) {
-                const loc = getNodeLoc(node);
-                findings.push(
-                  createFinding(vdApp004WildcardCors, {
-                    file: file.path,
-                    line: loc.line,
-                    ...(loc.column !== undefined ? { column: loc.column } : {}),
-                    snippet: lineSnippet(file, loc.line),
-                    why: "Request Origin header is reflected directly into Access-Control-Allow-Origin without an allowlist check.",
-                    remediation:
-                      "Verify the request Origin against a strict allowlist before setting Access-Control-Allow-Origin.",
-                  }),
-                );
+                stateFor(scope).reflectLoc = getNodeLoc(node);
               }
             } else if (headerName === ALLOW_CREDS_HEADER && isTrueValue(args[1])) {
-              const state = scopeHeaderSets.get(scope) ?? { wildcardLine: null, credsTrue: false };
-              state.credsTrue = true;
-              scopeHeaderSets.set(scope, state);
+              stateFor(scope).credsTrue = true;
             }
           }
         }
@@ -429,6 +483,20 @@ export const vdApp004WildcardCors: Rule = {
       walkAst(ast, (node) => {
         if (!isFunctionBoundary(node)) return;
         const state = scopeHeaderSets.get(node);
+        if (state?.credsTrue && state.reflectLoc) {
+          const loc = state.reflectLoc;
+          findings.push(
+            createFinding(vdApp004WildcardCors, {
+              file: file.path,
+              line: loc.line,
+              ...(loc.column !== undefined ? { column: loc.column } : {}),
+              snippet: lineSnippet(file, loc.line),
+              why: "Request Origin header is reflected into Access-Control-Allow-Origin with credentials enabled and no allowlist check.",
+              remediation:
+                "Verify the request Origin against a strict allowlist before setting Access-Control-Allow-Origin.",
+            }),
+          );
+        }
         if (state && state.wildcardLine !== null && state.credsTrue) {
           const line = state.wildcardLine;
           findings.push(

@@ -173,11 +173,16 @@ const JWT_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9_-])(?<secret>eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)/g,
 ];
 
+/**
+ * Schemes are capped at 64 characters: `\b` also fires after every `.` / `-`
+ * inside a long `a.b.c…` run, and an unbounded scheme would rescan the rest
+ * of the run from each of those positions (quadratic on minified lines).
+ */
 const URL_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   // scheme://user:password@host: mask only the password.
-  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s:@/?#"'`<>]*:)(?<secret>[^\s@/?#"'`<>]+)(?=@)/g,
+  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/[^\s:@/?#"'`<>]*:)(?<secret>[^\s@/?#"'`<>]+)(?=@)/g,
   // scheme://<token>@host: a long token used as the username (Git remotes, DSNs).
-  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]*:\/\/)(?<secret>[A-Za-z0-9._~-]{20,})(?=@)/g,
+  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/)(?<secret>[A-Za-z0-9._~-]{20,})(?=@)/g,
 ];
 
 const AUTH_SCHEME_RE =
@@ -275,8 +280,12 @@ function splitKeyWords(rawKey: string): string[] {
     .filter((word) => word.length > 0);
 }
 
+/** Keys longer than this are judged by their trailing part (the member name in `a.b.c.apiKey`). */
+const MAX_KEY_LENGTH = 200;
+
 function isSensitiveKey(rawKey: string): boolean {
-  const words = splitKeyWords(rawKey).filter((word) => !NON_SECRET_WORDS.has(word));
+  const key = rawKey.length > MAX_KEY_LENGTH ? rawKey.slice(-MAX_KEY_LENGTH) : rawKey;
+  const words = splitKeyWords(key).filter((word) => !NON_SECRET_WORDS.has(word));
   const last = words[words.length - 1];
   if (last === undefined || METADATA_SUFFIXES.has(last)) return false;
   const compact = words.join("");
@@ -286,6 +295,25 @@ function isSensitiveKey(rawKey: string): boolean {
     const qualifier = i > 0 ? words[i - 1] : undefined;
     return qualifier === undefined || !BENIGN_KEY_QUALIFIERS.has(qualifier);
   });
+}
+
+/**
+ * A key that is nothing but a weak word (`key`, `auth`) is usually a data
+ * structure field: `{ key: "X-Frame-Options", value: "DENY" }`, `{ key: "home.title" }`.
+ */
+function isLoneWeakKey(rawKey: string): boolean {
+  if (rawKey.length > MAX_KEY_LENGTH) return false;
+  const words = splitKeyWords(rawKey);
+  return words.length === 1 && WEAK_KEY_WORDS.has(words[0] ?? "");
+}
+
+/** Two or more plain words joined by `-` `_` `.` `:` `/`: header names, slugs, i18n paths. */
+function isDelimitedWordSequence(value: string): boolean {
+  const segments = value.split(/[-_.:/]+/);
+  return (
+    segments.length >= 2 &&
+    segments.every((seg) => /^(?:[A-Za-z][a-z]{0,24}|[A-Z]{1,12}|\d{1,4})$/.test(seg))
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +350,7 @@ function isUrlWithoutCredentials(value: string): boolean {
  */
 function isWordlike(segment: string): boolean {
   if (!/^[A-Za-z0-9_$.@~-]+$/.test(segment)) return false;
-  const body = segment.replace(/[0-9]+$/, ""); // allow trailing versions: v2, Card2, 2024
+  const body = segment.replace(/(?<![0-9])[0-9]+$/, ""); // allow trailing versions: v2, Card2, 2024
   if (body.length === 0) return true;
   let letters = 0;
   let caseFlips = 0;
@@ -351,12 +379,20 @@ function looksLikePath(value: string): boolean {
     .every(isWordlike);
 }
 
+/**
+ * One prose word: optional opening bracket/quote, letters with inner
+ * apostrophes or hyphens (`don't`, `well-known`, `pre-`), or a short number,
+ * then closing punctuation. Inner and closing classes don't overlap, so
+ * matching is linear.
+ */
+const PROSE_WORD_RE = /^[(["'“‘]?(?:[A-Za-z]+(?:['’-]+[A-Za-z]+)*-*|\d{1,3})[)\]"'”’.,!?:;]*$/;
+
 /** Two or more natural-language words, e.g. a validation message or a UI label. */
 function isProse(value: string): boolean {
   const words = value.trim().split(/\s+/);
   return (
     words.length >= 2 &&
-    words.every((word) => /^[(["'“‘]?(?:[A-Za-z][A-Za-z'’-]*|\d{1,3})[)\]"'”’.,!?:;]*$/.test(word))
+    words.every((word) => PROSE_WORD_RE.test(word))
   );
 }
 
@@ -455,27 +491,39 @@ type ValueContext = "code" | "config-line" | "config";
  * Reads an unquoted value starting at `at`. A `config-line` value that ends
  * the line is read whole, so `.env` passwords containing `;` or `)` stay
  * intact. Otherwise the value stops at code punctuation or a query-string `&`.
+ *
+ * Matches with sticky regexes directly on `text`, so the cost is the length of
+ * the value, not the rest of the line (long minified lines stay linear).
  */
 function readUnquotedValue(text: string, at: number, context: ValueContext): ValueSpan | null {
-  let lineEnd = text.length;
-  for (let i = at; i < text.length; i++) {
-    if (text[i] === "\n" || text[i] === "\r") {
-      lineEnd = i;
-      break;
-    }
-  }
-  const line = text.slice(at, lineEnd);
   if (context === "config-line") {
-    const whole = /^\S+/.exec(line)?.[0] ?? "";
+    const whole = stickyMatch(NON_SPACE_RUN_RE, text, at);
     const endsLine =
-      whole.length > 0 && !/[,;]$/.test(whole) && /^[ \t]*(?:(?:#|\/\/).*)?$/.test(line.slice(whole.length));
+      whole.length > 0 &&
+      !",;".includes(whole[whole.length - 1] ?? "") &&
+      stickyTest(LINE_TAIL_BLANK_OR_COMMENT_RE, text, at + whole.length);
     if (endsLine) {
       return { start: at, end: at + whole.length, resume: at + whole.length, quoted: false, configLike: true };
     }
   }
-  const run = /^[^\s"'`,;)\]}&]+/.exec(line)?.[0] ?? "";
+  const run = stickyMatch(UNQUOTED_VALUE_RUN_RE, text, at);
   if (run.length === 0) return null;
   return { start: at, end: at + run.length, resume: at + run.length, quoted: false, configLike: context === "config" };
+}
+
+const NON_SPACE_RUN_RE = /\S+/y;
+/** Rest of the line is blank or a `#` / `//` comment. */
+const LINE_TAIL_BLANK_OR_COMMENT_RE = /[ \t]*(?:(?:#|\/\/).*)?(?:[\n\r]|$)/y;
+const UNQUOTED_VALUE_RUN_RE = /[^\s"'`,;)\]}&]+/y;
+
+function stickyMatch(re: RegExp, text: string, at: number): string {
+  re.lastIndex = at;
+  return re.exec(text)?.[0] ?? "";
+}
+
+function stickyTest(re: RegExp, text: string, at: number): boolean {
+  re.lastIndex = at;
+  return re.test(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -486,40 +534,104 @@ function readUnquotedValue(text: string, at: number, context: ValueContext): Val
  * `key<sep>` where sep is `=`, `:`, `:=`, `=>`, `==` or `===`. The key may be
  * quoted or escaped-quoted (JSON, Python dicts, `os.environ["KEY"]`) and may
  * carry a TS/Python type annotation before `=` (`apiKey: string = "…"`).
+ *
+ * Matching is split in two so every character is examined a bounded number of
+ * times: KEY_RUN_RE finds each maximal key-like run once, and
+ * KEY_SEPARATOR_RE is tried (sticky) only at that run's end. A single
+ * `(?<![\w$])…[\w$.-]*…` regex restarts after every `.` / `-` inside a run,
+ * which is quadratic on dotted chains or base64url blobs in minified lines.
+ * Restarting inside a run can never succeed where the run's own start failed:
+ * every suffix of the run ends at the same character, so what follows is
+ * identical.
  */
-const KEY_SEPARATOR_SOURCE =
-  String.raw`(?<![\w$])(?<kq>\\?["'\x60]?)(?<key>[A-Za-z_$][\w$.-]*)\k<kq>\]?` +
-  String.raw`(?:[ \t]*:[ \t]*[A-Za-z_$][\w$.]*(?:<[^<>\n]{0,80}>)?(?:\[\])*` +
-  String.raw`(?:[ \t]*\|[ \t]*[A-Za-z_$][\w$.]*(?:\[\])*)*(?=[ \t]*=(?![=>])))?` +
-  String.raw`[ \t]*(?::=|=>|={1,3}|:)(?![=:])[ \t]*`;
+const KEY_RUN_RE = /(?<![\w$])[A-Za-z_$][\w$.-]*/g;
+const KEY_SEPARATOR_RE = new RegExp(
+  String.raw`\]?(?:[ \t]*:[ \t]*[A-Za-z_$][\w$.]*(?:<[^<>\n]{0,80}>)?(?:\[\])*` +
+    String.raw`(?:[ \t]*\|[ \t]*[A-Za-z_$][\w$.]*(?:\[\])*)*(?=[ \t]*=(?![=>])))?` +
+    String.raw`[ \t]*(?::=|=>|={1,3}|:)(?![=:])[ \t]*`,
+  "y",
+);
+const WORD_CHAR_RE = /[\w$]/;
 
 /** Text allowed before a key for the line to count as a config line (`.env`, YAML, Dockerfile, shell). */
 const CONFIG_LINE_PREFIX_RE = /^[ \t]*(?:(?:export|set|ENV|ARG)[ \t]+|-[ \t]+)?$/;
+/** A key indented further than this is not treated as starting a config line. Bounds per-match work. */
+const MAX_CONFIG_LINE_PREFIX = 256;
 
-function valueContextFor(key: string, lineBefore: string): ValueContext {
+/**
+ * Opening quotes a key at `keyAt` may carry, leftmost (preferred) first:
+ * `\"key\"`, `"key"`, or bare. A quoted form must start at or after `minStart`
+ * and must not follow a word character.
+ */
+function keyQuoteCandidates(text: string, keyAt: number, minStart: number): string[] {
+  const out: string[] = [];
+  const followsWord = (start: number): boolean => start > 0 && WORD_CHAR_RE.test(text[start - 1] ?? "");
+  const prev = text[keyAt - 1] ?? "";
+  if (keyAt - 2 >= minStart && text[keyAt - 2] === "\\" && QUOTES.has(prev) && !followsWord(keyAt - 2)) {
+    out.push("\\" + prev);
+  }
+  if (keyAt - 1 >= minStart && (QUOTES.has(prev) || prev === "\\") && !followsWord(keyAt - 1)) {
+    out.push(prev);
+  }
+  out.push("");
+  return out;
+}
+
+/** Matches the closing quote and separator after a key run. Returns where the key's text starts and where the value starts. */
+function matchKeySeparator(
+  text: string,
+  keyAt: number,
+  keyEnd: number,
+  minStart: number,
+): { matchStart: number; valueAt: number } | null {
+  for (const quote of keyQuoteCandidates(text, keyAt, minStart)) {
+    if (!text.startsWith(quote, keyEnd)) continue;
+    KEY_SEPARATOR_RE.lastIndex = keyEnd + quote.length;
+    if (KEY_SEPARATOR_RE.test(text)) return { matchStart: keyAt - quote.length, valueAt: KEY_SEPARATOR_RE.lastIndex };
+  }
+  return null;
+}
+
+function valueContextFor(key: string, text: string, lineStart: number, matchStart: number): ValueContext {
   if (key.includes(".")) return "code"; // member assignment: self.password = password
   // --flag=…, ?token=…, &key=…, ;Password=…, or a kebab-case key (x-api-key: …)
-  if (/[-?&;]$/.test(lineBefore) || key.includes("-")) return "config";
-  return CONFIG_LINE_PREFIX_RE.test(lineBefore) ? "config-line" : "code";
+  const prev = matchStart > lineStart ? (text[matchStart - 1] ?? "") : "";
+  if ((prev !== "" && "-?&;".includes(prev)) || key.includes("-")) return "config";
+  if (matchStart - lineStart > MAX_CONFIG_LINE_PREFIX) return "code";
+  return CONFIG_LINE_PREFIX_RE.test(text.slice(lineStart, matchStart)) ? "config-line" : "code";
 }
 
 function redactSensitiveAssignments(text: string): string {
-  const re = new RegExp(KEY_SEPARATOR_SOURCE, "g");
   let out = "";
   let cursor = 0;
-  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
-    const key = m.groups?.["key"] ?? "";
-    if (!isSensitiveKey(key)) continue; // resume right after the separator to find nested pairs
-    const valueAt = re.lastIndex;
-    const lineBefore = text.slice(text.lastIndexOf("\n", m.index - 1) + 1, m.index);
+  // Match positions only move forward, so the current line start is tracked incrementally.
+  let lineStart = 0;
+  let scanned = 0;
+  let searchFrom = 0;
+  for (;;) {
+    KEY_RUN_RE.lastIndex = searchFrom;
+    const m = KEY_RUN_RE.exec(text);
+    if (m === null) break;
+    const key = m[0];
+    const keyEnd = m.index + key.length;
+    const sep = matchKeySeparator(text, m.index, keyEnd, searchFrom);
+    searchFrom = keyEnd; // no separator: skip the whole run (see KEY_RUN_RE)
+    if (sep === null) continue;
+    searchFrom = sep.valueAt; // resume right after the separator to find nested pairs
+    if (!isSensitiveKey(key)) continue;
+    for (; scanned < sep.matchStart; scanned++) {
+      if (text.charCodeAt(scanned) === 10) lineStart = scanned + 1;
+    }
     const span =
-      readQuotedValue(text, valueAt) ?? readUnquotedValue(text, valueAt, valueContextFor(key, lineBefore));
+      readQuotedValue(text, sep.valueAt) ??
+      readUnquotedValue(text, sep.valueAt, valueContextFor(key, text, lineStart, sep.matchStart));
     if (span === null) continue;
     const value = text.slice(span.start, span.end);
     if (!shouldMaskValue(value, span)) continue;
+    if (isLoneWeakKey(key) && isDelimitedWordSequence(value.trim())) continue;
     out += text.slice(cursor, span.start) + maskSecret(value);
     cursor = span.end;
-    re.lastIndex = span.resume;
+    searchFrom = span.resume;
   }
   return out + text.slice(cursor);
 }

@@ -15,7 +15,10 @@ describe("VD-APP-002 supabase-rls", () => {
     );
 
     const findings = vdApp002SupabaseRls.run(makeCtx([sql]));
-    expect(findings).toHaveLength(3);
+    // One finding per unprotected table: invoices (never enabled) and audit_logs
+    // (reported once, at the DISABLE statement that leaves it unprotected).
+    expect(findings).toHaveLength(2);
+    expect(findings.map((f) => f.line).sort()).toEqual([1, 4]);
     expect(findings.every((f) => f.ruleId === "VD-APP-002" && f.severity === "critical")).toBe(true);
   });
 

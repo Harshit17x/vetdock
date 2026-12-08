@@ -4,16 +4,25 @@ import { createFinding } from "../utils/findings.js";
 
 const ENV_TEMPLATE_NAME_RE = /\.(?:example|sample|template|dist)(?:\.|$)/i;
 
-const CLIENT_PUBLIC_PREFIX_RE = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_)/;
-const CLIENT_SENSITIVE_PART_RE = /(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|ADMIN_TOKEN|DATABASE_URL)/i;
+const CLIENT_PUBLIC_PREFIX_RE = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_|EXPO_PUBLIC_|NUXT_PUBLIC_|GATSBY_)/;
+const CLIENT_PUBLIC_PREFIXES_LABEL = "NEXT_PUBLIC_/VITE_/PUBLIC_/REACT_APP_/EXPO_PUBLIC_/NUXT_PUBLIC_/GATSBY_";
+/**
+ * Server-only names that must never carry a client-bundled prefix. Provider API
+ * keys (OpenAI, Anthropic, Resend, ...) are billed secrets even though they are
+ * "just" API keys; publishable / anon keys are deliberately absent.
+ */
+const CLIENT_SENSITIVE_PART_RE =
+  /(?:SECRET|SERVICE_?ROLE|SERVICE_?KEY|PRIVATE|PASSWORD|ADMIN_?(?:TOKEN|KEY)|MASTER_?KEY|DATABASE_?URL|DB_?URL|(?:OPENAI|ANTHROPIC|CLAUDE|GROQ|MISTRAL|COHERE|REPLICATE|GEMINI|DEEPSEEK|PERPLEXITY|TOGETHER|FIREWORKS|XAI|ELEVENLABS|RESEND|SENDGRID|TWILIO|POSTMARK|MAILGUN)_?(?:API_?)?(?:KEY|TOKEN))/i;
 
 const SENSITIVE_ASSIGN_KEY_RE =
   /(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|AUTH_?KEY|SERVICE_?ROLE|DATABASE_?URL|CONNECTION_?STRING)/i;
 const BENIGN_ASSIGN_KEY_RE =
-  /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
+  /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|STORAGE_?KEY|LOOKUP_?KEY|ROUTE_?KEY|ROW_?KEY|OBJECT_?KEY|SEARCH_?KEY|IDEMPOTENCY_?KEY|DEDUPE_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
 
 const PLACEHOLDER_VALUE_RE =
-  /(?:changeme|your[_-]?api[_-]?key|your[_-]?secret|your[_-]?token|example|placeholder|replace[_-]?me|insert[_-]?here|todo|xxxx+|00000000)/i;
+  /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|\.\.\.|<[^<>]*>)/i;
+/** The same character repeated 10+ times (`aaaaaaaaaa`, `**********`). */
+const REPEATED_CHAR_RE = /(.)\1{9,}/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const URL_WITHOUT_CREDS_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@\s]+(?:\/[^\s]*)?$/;
 const FILE_PATH_RE = /^(?:\.{1,2}\/|\/|~\/)[\w./-]+$/;
@@ -21,6 +30,34 @@ const ENV_REF_RE = /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\}|<[^<>
 
 const MIN_ENTROPY_LEN = 20;
 const MIN_ENTROPY_BITS = 4.2;
+/** Hex alphabets top out at 4 bits/char, so `openssl rand -hex 32` secrets need their own floor. */
+const HEX_SECRET_RE = /^[0-9a-f]{32,}$/i;
+const MIN_HEX_ENTROPY_BITS = 3.0;
+/** Local development connection strings (`postgres://postgres:postgres@localhost:5432/db`). */
+const LOCAL_DEV_HOST_RE = /@(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)/i;
+
+/**
+ * Last words of identifiers that describe or label a secret rather than hold it:
+ * `tokenClassName`, `apiKeyHeader`, `secretName`, `TOKEN_HASH`, `passwordField`.
+ */
+const BENIGN_KEY_LAST_WORDS: ReadonlySet<string> = new Set([
+  "CLASS", "CLASSNAME", "CLASSES", "STYLE", "STYLES", "LABEL", "TEXT", "TITLE", "PLACEHOLDER", "MESSAGE", "MSG",
+  "ICON", "COLOR", "COLOUR", "HEADER", "FIELD", "PARAM", "NAME", "ID", "TYPE", "LENGTH", "COUNT", "EXPIRY",
+  "EXPIRES", "TTL", "ENDPOINT", "URI", "URL", "PATH", "FILE", "ENV", "VAR", "PREFIX", "REGEX", "PATTERN",
+  "SELECTOR", "HASH", "DIGEST", "CHECKSUM", "SHA", "VERSION", "FORMAT", "MODE", "PROVIDER", "STORAGE", "COOKIE",
+  "ROUTE", "EVENT", "STATUS", "ERROR", "HINT", "DESCRIPTION", "LINK", "HREF", "SCHEMA", "INPUT", "BUTTON",
+]);
+
+const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+const FIREBASE_CONFIG_SIBLING_KEYS: ReadonlySet<string> = new Set([
+  "authDomain",
+  "projectId",
+  "messagingSenderId",
+  "appId",
+  "storageBucket",
+]);
+const GOOGLE_API_KEY_LABEL = "Google API key";
+const GOOGLE_BROWSER_KEY_RE = /^AIza[0-9A-Za-z_-]{35}$/;
 
 const HIGH_CONFIDENCE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
   { label: "OpenAI / Anthropic API key", re: /(?<![A-Za-z0-9])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,}/g },
@@ -31,7 +68,7 @@ const HIGH_CONFIDENCE_PATTERNS: ReadonlyArray<{ readonly label: string; readonly
   { label: "GitLab token", re: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}/g },
   { label: "AWS access key ID", re: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/g },
   { label: "Slack token", re: /(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{8,}/g },
-  { label: "Google API key", re: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g },
+  { label: GOOGLE_API_KEY_LABEL, re: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g },
   { label: "Package / AI provider token", re: /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|sb_secret_[A-Za-z0-9_-]{16,})/g },
   { label: "SendGrid API key", re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
   { label: "Private key block", re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g },
@@ -47,12 +84,55 @@ function isPlaceholder(value: string): boolean {
   if (trimmed.length === 0) return true;
   if (ENV_REF_RE.test(trimmed)) return true;
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return true;
+  if (REPEATED_CHAR_RE.test(trimmed)) return true;
   return false;
+}
+
+function splitIdentifierWords(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toUpperCase()
+    .split(/[^A-Z0-9]+/)
+    .filter((w) => w.length > 0);
+}
+
+/** Decodes a JWT payload and returns its `role` / `iss` claims, or null when it is not a JSON JWT. */
+function decodeJwtClaims(token: string): { role: string | null; iss: string | null } | null {
+  const payload = token.split(".")[1];
+  if (!payload) return null;
+  try {
+    const json: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (typeof json !== "object" || json === null) return null;
+    const rec = json as Record<string, unknown>;
+    return {
+      role: typeof rec["role"] === "string" ? rec["role"] : null,
+      iss: typeof rec["iss"] === "string" ? rec["iss"] : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Supabase anon / authenticated JWTs are designed to ship to browsers. */
+function isPublicRoleJwt(value: string): boolean {
+  JWT_RE.lastIndex = 0;
+  const match = JWT_RE.exec(value.trim());
+  if (!match || match[0].length !== value.trim().length) return false;
+  const role = decodeJwtClaims(match[0])?.role;
+  return role === "anon" || role === "authenticated";
+}
+
+/** Kebab / dotted / snake sequences of plain words: `Access-Control-Allow-Origin`, `bg-blue-500`, `home.title`. */
+function isDelimitedWordSequence(value: string): boolean {
+  const segments = value.split(/[-_.:/[\]()#%!,=@&>]+/).filter((s) => s.length > 0);
+  if (segments.length < 3) return false;
+  return segments.every((seg) => /^(?:[A-Za-z][a-z]*|[A-Z]+|\d{1,4})$/.test(seg));
 }
 
 function isWordlikeIdentifier(value: string): boolean {
   if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(value)) return false;
-  if (/[0-9].*[A-Za-z]|[A-Za-z].*[0-9]/.test(value)) {
+  // Two independent linear tests; `/[0-9].*[A-Za-z]|[A-Za-z].*[0-9]/` is quadratic on long digit-free values.
+  if (/[0-9]/.test(value) && /[A-Za-z]/.test(value)) {
     const digits = (value.match(/[0-9]/g) ?? []).length;
     if (digits > 2) return false;
   }
@@ -66,13 +146,21 @@ function isHighEntropySecret(value: string): boolean {
   if (/\s/.test(trimmed)) return false;
   if (isPlaceholder(trimmed)) return false;
   if (UUID_RE.test(trimmed) || URL_WITHOUT_CREDS_RE.test(trimmed) || FILE_PATH_RE.test(trimmed)) return false;
-  if (isWordlikeIdentifier(trimmed)) return false;
+  if (LOCAL_DEV_HOST_RE.test(trimmed)) return false;
+  if (isPublicRoleJwt(trimmed)) return false;
+  if (isWordlikeIdentifier(trimmed) || isDelimitedWordSequence(trimmed)) return false;
+  if (HEX_SECRET_RE.test(trimmed)) return shannonEntropy(trimmed) >= MIN_HEX_ENTROPY_BITS;
   return shannonEntropy(trimmed) >= MIN_ENTROPY_BITS;
 }
 
 function isSensitiveAssignKey(key: string): boolean {
   if (!SENSITIVE_ASSIGN_KEY_RE.test(key)) return false;
   if (BENIGN_ASSIGN_KEY_RE.test(key) && !/(?:SECRET|SERVICE_?ROLE|PRIVATE_?KEY)/i.test(key)) {
+    return false;
+  }
+  const last = splitIdentifierWords(key).at(-1);
+  const benignLast = last !== undefined && (BENIGN_KEY_LAST_WORDS.has(last) || /^(?:SHA\d*|MD5)$/.test(last));
+  if (benignLast && !/(?:DATABASE_?URL|CONNECTION_?STRING)$/i.test(key)) {
     return false;
   }
   return true;
@@ -108,8 +196,57 @@ function extractFallbackStringLiterals(node: unknown): Array<{ value: string; no
   return out;
 }
 
-function checkHighConfidencePatterns(file: ScannedFile, line: number, text: string, out: Finding[]): boolean {
+interface PatternOptions {
+  /** Firebase / Google browser keys are public by design (restricted by referrer and security rules). */
+  readonly allowPublicGoogleKey?: boolean;
+}
+
+/** True when the literal is already covered by the pattern pass (avoids a second, entropy-based finding). */
+function matchesHighConfidencePattern(value: string): boolean {
+  if (value.includes("eyJ")) {
+    JWT_RE.lastIndex = 0;
+    for (let m = JWT_RE.exec(value); m !== null; m = JWT_RE.exec(value)) {
+      if (decodeJwtClaims(m[0])?.role === "service_role") return true;
+    }
+  }
+  return HIGH_CONFIDENCE_PATTERNS.some(({ re }) => {
+    re.lastIndex = 0;
+    return re.test(value);
+  });
+}
+
+function checkServiceRoleJwt(file: ScannedFile, line: number, text: string, out: Finding[]): boolean {
+  if (!text.includes("eyJ")) return false;
+  JWT_RE.lastIndex = 0;
+  for (let m = JWT_RE.exec(text); m !== null; m = JWT_RE.exec(text)) {
+    const claims = decodeJwtClaims(m[0]);
+    // `supabase-demo` is the CLI's publicly documented local-development key.
+    if (claims?.role !== "service_role" || claims.iss === "supabase-demo") continue;
+    out.push(
+      createFinding(vdApp001ExposedSecrets, {
+        file: file.path,
+        line,
+        snippet: lineSnippet(file, line),
+        why: "Detected a hardcoded Supabase service_role JWT, which bypasses every Row Level Security policy.",
+        remediation:
+          "Rotate the project's JWT secret / service_role key, remove it from source, and read it only from a server-side environment variable.",
+      }),
+    );
+    return true;
+  }
+  return false;
+}
+
+function checkHighConfidencePatterns(
+  file: ScannedFile,
+  line: number,
+  text: string,
+  out: Finding[],
+  options: PatternOptions = {},
+): boolean {
+  if (checkServiceRoleJwt(file, line, text, out)) return true;
   for (const { label, re } of HIGH_CONFIDENCE_PATTERNS) {
+    if (label === GOOGLE_API_KEY_LABEL && options.allowPublicGoogleKey) continue;
     re.lastIndex = 0;
     const match = re.exec(text);
     if (!match) continue;
@@ -130,7 +267,12 @@ function checkHighConfidencePatterns(file: ScannedFile, line: number, text: stri
   return false;
 }
 
-function scanEnvOrConfigFile(file: ScannedFile, out: Finding[]): void {
+/**
+ * @param namesOnly - local, git-ignored env files: only client-exposed variable
+ *   names are reported (they are inlined into browser bundles at build time);
+ *   the secret values themselves never leave the developer's machine.
+ */
+function scanEnvOrConfigFile(file: ScannedFile, out: Finding[], namesOnly: boolean): void {
   const isEnv = file.tags.has("env");
   const isConfig = file.tags.has("config");
   if (!isEnv && !isConfig) return;
@@ -146,7 +288,9 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[]): void {
       if (envMatch) {
         const key = envMatch[1] ?? "";
         const rawValue = envMatch[2] ?? "";
-        const value = stripQuotes(rawValue.replace(/\s+#.*$/, ""));
+        // Strip an inline ` # comment` with a fixed-width search (`/\s+#.*$/` backtracks on long whitespace runs).
+        const commentAt = rawValue.search(/\s#/);
+        const value = stripQuotes(commentAt === -1 ? rawValue : rawValue.slice(0, commentAt));
 
         if (isClientExposedDangerousVar(key)) {
           out.push(
@@ -155,13 +299,18 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[]): void {
               line,
               snippet: trimmed,
               why: `Client-exposed environment variable "${key}" carries a sensitive server-only suffix and can be bundled into browser code.`,
-              remediation: `Rename "${key}" to remove the client-public prefix (NEXT_PUBLIC_/VITE_/PUBLIC_/REACT_APP_) and read it only in server-side code.`,
+              remediation: `Rename "${key}" to remove the client-public prefix (${CLIENT_PUBLIC_PREFIXES_LABEL}) and read it only in server-side code.`,
             }),
           );
           continue;
         }
+        if (namesOnly) continue;
 
-        const matchedPattern = checkHighConfidencePatterns(file, line, value, out);
+        const clientPublic = CLIENT_PUBLIC_PREFIX_RE.test(key);
+        if (clientPublic && GOOGLE_BROWSER_KEY_RE.test(value)) continue; // Firebase / Maps browser key
+        const matchedPattern = checkHighConfidencePatterns(file, line, value, out, {
+          allowPublicGoogleKey: clientPublic,
+        });
         if (!matchedPattern && isSensitiveAssignKey(key) && isHighEntropySecret(value)) {
           out.push(
             createFinding(vdApp001ExposedSecrets, {
@@ -178,7 +327,7 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[]): void {
       }
     }
 
-    if (isConfig) {
+    if (isConfig && !namesOnly) {
       const matchedPattern = checkHighConfidencePatterns(file, line, trimmed, out);
       const kvMatch = /["']?([A-Za-z_$][\w.-]*)["']?\s*[:=]\s*["']([^"'\n]+)["']/.exec(trimmed);
       if (kvMatch) {
@@ -210,17 +359,38 @@ function scanEnvOrConfigFile(file: ScannedFile, out: Finding[]): void {
   }
 }
 
+/** `{ apiKey: "AIza…", authDomain, projectId, … }` is a Firebase web config, which is public by design. */
+function firebaseConfigApiKeyNode(obj: AstNode): AstNode | null {
+  const props = Array.isArray(obj["properties"]) ? obj["properties"] : [];
+  let apiKeyValue: AstNode | null = null;
+  let siblings = 0;
+  for (const prop of props) {
+    if (!isAstNode(prop) || prop.type !== "ObjectProperty") continue;
+    const name = getPropertyKeyName(prop);
+    if (name === "apiKey" && isAstNode(prop["value"])) apiKeyValue = prop["value"];
+    else if (name && FIREBASE_CONFIG_SIBLING_KEYS.has(name)) siblings += 1;
+  }
+  return apiKeyValue && siblings >= 1 ? apiKeyValue : null;
+}
+
 function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   const ast = file.getAst();
   if (!ast) return;
   const patternLines = new Set<number>();
+  const publicGoogleKeyNodes = new WeakSet<object>();
 
   walkAst(ast, (node) => {
+    if (node.type === "ObjectExpression") {
+      const apiKeyNode = firebaseConfigApiKeyNode(node);
+      if (apiKeyNode) publicGoogleKeyNodes.add(apiKeyNode);
+    }
+
     if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
       const value = staticStringValue(node);
       if (value !== null) {
         const loc = getNodeLoc(node);
-        if (checkHighConfidencePatterns(file, loc.line, value, out)) {
+        const options = { allowPublicGoogleKey: publicGoogleKeyNodes.has(node) };
+        if (checkHighConfidencePatterns(file, loc.line, value, out, options)) {
           patternLines.add(loc.line);
         }
       }
@@ -244,7 +414,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
             ...(loc.column !== undefined ? { column: loc.column } : {}),
             snippet: lineSnippet(file, loc.line),
             why: `Client-exposed environment variable "${propName}" exposes a sensitive server credential to client bundles.`,
-            remediation: `Rename "${propName}" without a public client prefix and keep all privileged tokens inside server-only handlers.`,
+            remediation: `Rename "${propName}" without a public client prefix (${CLIENT_PUBLIC_PREFIXES_LABEL}) and keep all privileged tokens inside server-only handlers.`,
           }),
         );
       }
@@ -281,11 +451,9 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
 
     if (assignKey && rhsNode && isSensitiveAssignKey(assignKey)) {
       for (const lit of extractFallbackStringLiterals(rhsNode)) {
+        if (publicGoogleKeyNodes.has(lit.node)) continue;
         const loc = getNodeLoc(lit.node);
-        if (patternLines.has(loc.line) || HIGH_CONFIDENCE_PATTERNS.some(({ re }) => {
-          re.lastIndex = 0;
-          return re.test(lit.value);
-        })) {
+        if (patternLines.has(loc.line) || matchesHighConfidencePattern(lit.value)) {
           continue;
         }
         if (isHighEntropySecret(lit.value)) {
@@ -333,7 +501,12 @@ export const vdApp001ExposedSecrets: Rule = {
       if (file.tags.has("js-ts")) {
         scanJsTsFile(file, findings);
       } else {
-        scanEnvOrConfigFile(file, findings);
+        // Inside a git repository, an untracked env file is a local, git-ignored
+        // secret store: only its client-exposed names can leak (via the bundle).
+        // Outside git (archives, plain folders) every env file is scanned.
+        const localOnlyEnv =
+          file.tags.has("env") && ctx.gitTrackedFiles.size > 0 && !ctx.gitTrackedFiles.has(file.path);
+        scanEnvOrConfigFile(file, findings, localOnlyEnv);
       }
     }
 

@@ -26,8 +26,8 @@ export const vdMcp005ContextRotBloat: Rule = {
       if (!exceedsTokens && !exceedsToolCount) continue;
 
       const severity = estimate.estimatedTokens > HIGH_SEVERITY_TOKEN_THRESHOLD ? "high" : "medium";
-      const lineIdx = file.lines.findIndex((l) => /tool|mcpServers|tools/i.test(l));
-      const line = lineIdx >= 0 ? lineIdx + 1 : 1;
+      const lineIdx = file.lines.findIndex((l) => /"tools"|\btools\b/.test(l));
+      const line = estimate.firstToolLine ?? (lineIdx >= 0 ? lineIdx + 1 : 1);
 
       findings.push(
         createFinding(vdMcp005ContextRotBloat, {

@@ -108,6 +108,58 @@ export function getCalleeName(node: unknown): string | null {
   }
 }
 
+/**
+ * Property / identifier names along a callee chain, looking through intermediate
+ * calls, awaits, and TS casts: `supabase.from("t").insert` -> ["supabase", "from", "insert"],
+ * `(await createClient()).auth.getUser` -> ["createClient", "auth", "getUser"].
+ * Computed members with non-static keys contribute an empty string.
+ */
+export function getCalleeChain(node: unknown): string[] {
+  const out: string[] = [];
+  let current: unknown = node;
+  for (let guard = 0; guard < 64 && isAstNode(current); guard++) {
+    switch (current.type) {
+      case "Identifier":
+        out.unshift(typeof current["name"] === "string" ? current["name"] : "");
+        return out;
+      case "ThisExpression":
+        out.unshift("this");
+        return out;
+      case "MemberExpression":
+      case "OptionalMemberExpression": {
+        const prop = current["property"];
+        const name =
+          current["computed"] === true
+            ? staticStringValue(prop)
+            : isAstNode(prop) && prop.type === "Identifier" && typeof prop["name"] === "string"
+              ? prop["name"]
+              : null;
+        out.unshift(name ?? "");
+        current = current["object"];
+        break;
+      }
+      case "CallExpression":
+      case "OptionalCallExpression":
+      case "NewExpression":
+        current = current["callee"];
+        break;
+      case "AwaitExpression":
+        current = current["argument"];
+        break;
+      case "ChainExpression":
+      case "TSAsExpression":
+      case "TSTypeAssertion":
+      case "TSNonNullExpression":
+      case "ParenthesizedExpression":
+        current = current["expression"];
+        break;
+      default:
+        return out;
+    }
+  }
+  return out;
+}
+
 /** Unwraps TS casts/parentheses and returns a static string when determinable. */
 export function staticStringValue(node: unknown): string | null {
   if (!isAstNode(node)) return null;
@@ -140,6 +192,16 @@ export function staticStringValue(node: unknown): string | null {
     default:
       return null;
   }
+}
+
+/** Cooked (or raw) text of each TemplateLiteral quasi; `value` is a plain `{ raw, cooked }` object, not a node. */
+export function templateQuasiTexts(node: unknown): string[] {
+  if (!isAstNode(node) || node.type !== "TemplateLiteral" || !Array.isArray(node["quasis"])) return [];
+  return node["quasis"].map((q) => {
+    const value = isAstNode(q) ? (q["value"] as { cooked?: unknown; raw?: unknown } | undefined) : undefined;
+    if (typeof value?.cooked === "string") return value.cooked;
+    return typeof value?.raw === "string" ? value.raw : "";
+  });
 }
 
 /** Returns true if the node is a TemplateLiteral with at least one interpolated expression. */
