@@ -29,7 +29,7 @@
   },
   "type": "module",
   "bin": {
-    "vetdock": "./dist/cli.mjs"
+    "vetdock": "dist/cli.mjs"
   },
   "files": [
     "dist/cli.mjs",
@@ -46,8 +46,7 @@
     "postpack": "node -e \"for (const f of ['README.md', 'LICENSE']) require('node:fs').rmSync(f, { force: true })\""
   },
   "publishConfig": {
-    "access": "public",
-    "provenance": true
+    "access": "public"
   },
   "dependencies": {
     "@babel/parser": "^7.26.0",
