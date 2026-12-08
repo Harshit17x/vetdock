@@ -173,7 +173,9 @@ describe("VD-APP-001 secrets (dogfood)", () => {
         file("src/validate.ts", 'export const tokenPattern = "^[A-Za-z0-9_\\\\-]{32,64}$";'),
         file(
           "android/app/google-services.json",
-          JSON.stringify({ client: [{ api_key: [{ current_key: "AIzaSyB1c2D3e4F5g6H7i8J9k0L1m2N3o4P5q6R" }] }] }),
+          JSON.stringify({
+            client: [{ api_key: [{ current_key: "AIza" + "SyB1c2D3e4F5g6H7i8J9k0L1m2N3o4P5q6R" }] }],
+          }),
         ),
       ),
     ).toEqual([]);
