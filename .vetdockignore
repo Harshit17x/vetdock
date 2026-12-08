@@ -2,3 +2,6 @@
 examples/
 packages/*/tests/
 action/tests/
+
+# Launch video source: replays the canary app's findings verbatim
+video/

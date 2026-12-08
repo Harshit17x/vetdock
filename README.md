@@ -15,9 +15,9 @@
 
 <a id="demo"></a>
 
-![VetDock Terminal Demo](./docs/demo.gif)
+![VetDock terminal demo: scan blocks an AI-built app, --fix-prompt, re-scan passes, then inspect two public MCP servers](./docs/launch-demo.gif)
 
-<sub>One scan of the synthetic demo app takes about 60 ms. It finds leaked keys, Supabase tables without Row Level Security, a poisoned MCP tool, and MCP schemas that burn ~2,700 tokens every turn.</sub>
+<sub>Real VetDock output, replayed. A scan of the synthetic demo app finds leaked keys, Supabase tables without Row Level Security and a poisoned MCP tool in well under a second. <code>--fix-prompt</code> turns the findings into a checklist for your coding agent, and <code>inspect</code> vets public MCP servers without installing them.</sub>
 
 </div>
 
