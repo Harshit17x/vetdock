@@ -1,0 +1,3 @@
+# Ignore synthetic canary app and adversarial test fixtures
+examples/
+packages/*/tests/

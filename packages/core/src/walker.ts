@@ -118,7 +118,7 @@ async function loadFile(rootDir: string, posixPath: string): Promise<ScannedFile
     const buffer = await readFile(absolute);
     if (buffer.length > MAX_FILE_BYTES) return null;
     if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return null;
-    const content = buffer.toString("utf8").replace(/^﻿/, "");
+    const content = buffer.toString("utf8").replace(/^\uFEFF/, "");
     return Object.freeze({
       path: posixPath,
       content,

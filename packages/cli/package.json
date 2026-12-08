@@ -2,6 +2,9 @@
   "name": "vetdock",
   "version": "0.1.0",
   "type": "module",
+  "bin": {
+    "vetdock": "./dist/cli.mjs"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -12,12 +15,15 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsup src/index.ts --format esm --dts --clean"
+    "build": "tsup"
   },
   "dependencies": {
+    "@babel/parser": "^7.26.0",
     "@vetdock/core": "*",
     "@vetdock/rules": "*",
     "cac": "^6.7.14",
-    "picocolors": "^1.1.1"
+    "ignore": "^7.0.3",
+    "picocolors": "^1.1.1",
+    "tinyglobby": "^0.2.10"
   }
 }
