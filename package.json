@@ -10,9 +10,9 @@
     "packages/*"
   ],
   "scripts": {
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck": "tsc -b packages/core packages/rules packages/cli && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
-    "build": "npm run build --workspaces --if-present"
+    "build": "tsc -b packages/core packages/rules packages/cli && npm run build --workspaces --if-present"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
