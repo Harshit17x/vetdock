@@ -23135,14 +23135,14 @@ function isLocalFileReadCall(node) {
   const callee = getCalleeName(node["callee"]);
   return callee !== null && FILE_READ_CALLEE_RE.test(callee) && !isSelfAssetRead(node);
 }
-function carriesFileData(node, isTainted) {
+function carriesFileData(node, isTainted2) {
   let found = false;
   walkAst(node, (child) => {
     if (found)
       return false;
     if (isLocalFileReadCall(child))
       found = true;
-    else if (child.type === "Identifier" && isTainted(String(child["name"] ?? "")))
+    else if (child.type === "Identifier" && isTainted2(String(child["name"] ?? "")))
       found = true;
     return found ? false : void 0;
   });
@@ -23497,6 +23497,184 @@ var vdMcp005ContextRotBloat = {
   }
 };
 
+// packages/rules/dist/mcp/VD-MCP-006-mcp-path-traversal.js
+var TOOL_REGISTRATION = /(?:^|\.)(?:tool|registerTool|addTool|setRequestHandler)$/;
+var FS_SINK = /(?:^|\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|unlink|unlinkSync|rm|rmSync|readdir|readdirSync|copyFile|copyFileSync|rename|renameSync)$/;
+var PATH_BUILDER = /^(?:path\.)?(?:join|resolve|normalize)$|^(?:path\.posix|path\.win32)\.(?:join|resolve|normalize)$/;
+var CONTAINMENT_HELPER = /(?:^|\.)(?:isWithin\w*|isInside\w*|isPathInside|isSubPath|isSubdir\w*|assertWithin\w*|ensureWithin\w*|assertInside\w*)$/;
+var FUNCTION_TYPES2 = /* @__PURE__ */ new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+var WHY = "An MCP tool passes a model-supplied path to the filesystem without checking that it stays inside an allowed root.";
+var FIX = 'Resolve the path against a fixed root and refuse anything outside it, e.g. `const full = path.resolve(ROOT, p); if (!full.startsWith(ROOT + path.sep)) throw new Error("outside root");`.';
+function patternNames(node, out) {
+  if (!isAstNode(node))
+    return;
+  if (node.type === "Identifier")
+    out.add(String(node["name"]));
+  else if (node.type === "ObjectPattern" && Array.isArray(node["properties"])) {
+    for (const prop of node["properties"]) {
+      if (!isAstNode(prop))
+        continue;
+      patternNames(prop.type === "RestElement" ? prop["argument"] : prop["value"], out);
+    }
+  } else if (node.type === "ArrayPattern" && Array.isArray(node["elements"])) {
+    for (const el of node["elements"])
+      patternNames(el, out);
+  } else if (node.type === "AssignmentPattern")
+    patternNames(node["left"], out);
+  else if (node.type === "RestElement")
+    patternNames(node["argument"], out);
+}
+function isTainted(node, tainted) {
+  if (!isAstNode(node))
+    return false;
+  switch (node.type) {
+    case "Identifier":
+      return tainted.has(String(node["name"]));
+    case "MemberExpression":
+    case "OptionalMemberExpression":
+      return isTainted(node["object"], tainted);
+    case "AwaitExpression":
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+      return isTainted(node["argument"] ?? node["expression"], tainted);
+    case "TemplateLiteral":
+      return Array.isArray(node["expressions"]) && node["expressions"].some((e) => isTainted(e, tainted));
+    case "BinaryExpression":
+      return node["operator"] === "+" && (isTainted(node["left"], tainted) || isTainted(node["right"], tainted));
+    case "CallExpression": {
+      const callee = getCalleeName(node["callee"]) ?? "";
+      const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      return PATH_BUILDER.test(callee) && args.some((a) => isTainted(a, tainted));
+    }
+    default:
+      return false;
+  }
+}
+function scanHandler(handler, file, out) {
+  const tainted = /* @__PURE__ */ new Set();
+  for (const param of Array.isArray(handler["params"]) ? handler["params"] : [])
+    patternNames(param, tainted);
+  if (tainted.size === 0)
+    return;
+  const sinks = [];
+  let guarded = false;
+  walkAst(handler["body"], (node) => {
+    if (node.type === "VariableDeclarator" && isTainted(node["init"], tainted))
+      patternNames(node["id"], tainted);
+    if (node.type === "AssignmentExpression" && isTainted(node["right"], tainted))
+      patternNames(node["left"], tainted);
+    if (node.type !== "CallExpression")
+      return;
+    const callee = getCalleeName(node["callee"]) ?? "";
+    const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+    const calleeNode = node["callee"];
+    if (CONTAINMENT_HELPER.test(callee) && args.some((a) => isTainted(a, tainted)) || /(?:^|\.)relative$/.test(callee) && args.some((a) => isTainted(a, tainted)) || isAstNode(calleeNode) && calleeNode.type === "MemberExpression" && /^startsWith$/.test(String(isAstNode(calleeNode["property"]) ? calleeNode["property"]["name"] : "")) && isTainted(calleeNode["object"], tainted)) {
+      guarded = true;
+    }
+    if (FS_SINK.test(callee) && isTainted(args[0], tainted))
+      sinks.push(node);
+  });
+  if (guarded)
+    return;
+  const lines = /* @__PURE__ */ new Set();
+  for (const sink of sinks) {
+    const loc = getNodeLoc(sink);
+    if (lines.has(loc.line))
+      continue;
+    lines.add(loc.line);
+    out.push(createFinding(vdMcp006McpPathTraversal, {
+      file: file.path,
+      line: loc.line,
+      ...loc.column !== void 0 ? { column: loc.column } : {},
+      snippet: lineSnippet(file, loc.line),
+      why: WHY,
+      remediation: FIX
+    }));
+  }
+}
+function scanJsTsFile4(file, out) {
+  const ast = file.getAst();
+  if (!ast)
+    return;
+  walkAst(ast, (node) => {
+    if (node.type !== "CallExpression" || !TOOL_REGISTRATION.test(getCalleeName(node["callee"]) ?? ""))
+      return;
+    for (const arg of Array.isArray(node["arguments"]) ? node["arguments"] : []) {
+      if (isAstNode(arg) && FUNCTION_TYPES2.has(arg.type))
+        scanHandler(arg, file, out);
+    }
+  });
+}
+var PY_TOOL_DECORATOR = /^\s*@\s*[\w.]*\btool\s*(?:\(.*\))?\s*$/;
+var PY_DEF = /^(\s*)(?:async\s+)?def\s+\w+\s*\(([^)]*)\)/;
+var PY_GUARD = /\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
+function pyParams(signature) {
+  return signature.split(",").map((p) => p.split(/[:=]/)[0]?.replace(/^\*+/, "").trim() ?? "").filter((p) => p && p !== "self" && p !== "ctx" && p !== "context");
+}
+function pySinkLine(line, params) {
+  const names = params.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  if (!names)
+    return false;
+  const arg = String.raw`[^)\n]*\b(?:${names})\b`;
+  return new RegExp(String.raw`\bopen\s*\(${arg}`).test(line) || new RegExp(String.raw`\bPath\s*\(${arg}[^)\n]*\)\s*\.(?:read_text|read_bytes|write_text|write_bytes|open|unlink)\b`).test(line) || new RegExp(String.raw`\b(?:os\.remove|os\.unlink|shutil\.rmtree|shutil\.copy\w*)\s*\(${arg}`).test(line);
+}
+function scanPythonFile3(file, out) {
+  const lines = file.lines;
+  for (let i = 0; i < lines.length; i++) {
+    if (!PY_TOOL_DECORATOR.test(lines[i] ?? ""))
+      continue;
+    let d = i + 1;
+    while (d < lines.length && /^\s*@/.test(lines[d] ?? ""))
+      d++;
+    const def = PY_DEF.exec(lines[d] ?? "");
+    if (!def)
+      continue;
+    const indent = def[1]?.length ?? 0;
+    const params = pyParams(def[2] ?? "");
+    const body = [];
+    for (let j = d + 1; j < lines.length; j++) {
+      const text = lines[j] ?? "";
+      if (text.trim() === "")
+        continue;
+      if ((/^\s*/.exec(text)?.[0].length ?? 0) <= indent)
+        break;
+      body.push(j);
+    }
+    if (body.some((j) => PY_GUARD.test(lines[j] ?? "")))
+      continue;
+    for (const j of body) {
+      const text = lines[j] ?? "";
+      if (text.trim().startsWith("#") || !pySinkLine(text, params))
+        continue;
+      out.push(createFinding(vdMcp006McpPathTraversal, {
+        file: file.path,
+        line: j + 1,
+        snippet: text.trim(),
+        why: WHY,
+        remediation: "Resolve the path under a fixed root and refuse anything outside it, e.g. `target = (ROOT / name).resolve(); if not target.is_relative_to(ROOT): raise ValueError()`."
+      }));
+    }
+  }
+}
+var vdMcp006McpPathTraversal = {
+  id: "VD-MCP-006",
+  title: "MCP tool passes a model-supplied path to the filesystem without a containment check",
+  severity: "high",
+  category: "mcp-supply-chain",
+  modes: ["mcp"],
+  fileTags: ["js-ts", "python"],
+  run(ctx) {
+    const findings = [];
+    for (const file of ctx.files) {
+      if (file.tags.has("js-ts"))
+        scanJsTsFile4(file, findings);
+      else if (file.tags.has("python"))
+        scanPythonFile3(file, findings);
+    }
+    return findings;
+  }
+};
+
 // packages/rules/dist/index.js
 var APP_RULES = Object.freeze([
   vdApp001ExposedSecrets,
@@ -23510,7 +23688,8 @@ var MCP_RULES = Object.freeze([
   vdMcp002ToolPoisoning,
   vdMcp003CredentialStoreAccess,
   vdMcp004CovertExfiltration,
-  vdMcp005ContextRotBloat
+  vdMcp005ContextRotBloat,
+  vdMcp006McpPathTraversal
 ]);
 var BUILTIN_RULES = Object.freeze([...APP_RULES, ...MCP_RULES]);
 

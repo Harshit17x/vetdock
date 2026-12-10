@@ -1,7 +1,7 @@
 # Vulnerable Vibe App (Synthetic VetDock Canary)
 
 > [!WARNING]
-> **100% Synthetic Test Target:** Every security flaw, API endpoint, MCP tool definition, skill file, and credential placeholder inside `examples/vulnerable-vibe-app/` is **100% synthetic** and exists solely to demonstrate and test **VetDock** (`VD-APP-001`..`005` and `VD-MCP-001`..`005`).
+> **100% Synthetic Test Target:** Every security flaw, API endpoint, MCP tool definition, skill file, and credential placeholder inside `examples/vulnerable-vibe-app/` is **100% synthetic** and exists solely to demonstrate and test **VetDock** (`VD-APP-001`..`005` and `VD-MCP-001`..`006`).
 >
 > **Do NOT deploy this code or copy patterns from this directory into production.**
 

@@ -7,8 +7,8 @@ import { walkWorkspace, DEFAULT_CONFIG } from "@vetdock/core";
 const CANARY_DIR = fileURLToPath(new URL("../../../examples/vulnerable-vibe-app", import.meta.url));
 
 describe("BUILTIN_RULES full canary integration against examples/vulnerable-vibe-app", () => {
-  it("fires all 10 built-in rules cleanly with grade F, zero rule errors, and redacted secrets", async () => {
-    expect(BUILTIN_RULES).toHaveLength(10);
+  it("fires all 11 built-in rules cleanly with grade F, zero rule errors, and redacted secrets", async () => {
+    expect(BUILTIN_RULES).toHaveLength(11);
 
     const result = await runScan({
       rootDir: CANARY_DIR,
@@ -33,6 +33,7 @@ describe("BUILTIN_RULES full canary integration against examples/vulnerable-vibe
         "VD-MCP-003",
         "VD-MCP-004",
         "VD-MCP-005",
+        "VD-MCP-006",
       ]),
     );
 
@@ -46,7 +47,7 @@ describe("BUILTIN_RULES full canary integration against examples/vulnerable-vibe
     const walked = await walkWorkspace(CANARY_DIR, DEFAULT_CONFIG);
     const contextRot = analyzeContextRot(walked.files);
     expect(contextRot.serverCount).toBe(1);
-    expect(contextRot.totalTools).toBe(18);
+    expect(contextRot.totalTools).toBe(19);
     expect(contextRot.estimatedSchemaTokens).toBeGreaterThan(2500);
     expect(contextRot.status).toBe("bloated");
   });

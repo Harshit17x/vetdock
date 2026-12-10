@@ -11,7 +11,7 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square)](https://nodejs.org)
 [![Telemetry: Zero](https://img.shields.io/badge/telemetry-zero-10B981?style=flat-square)](#privacy--zero-execution-guarantee)
 
-[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [10 Built-In Rules](#10-built-in-rules) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
+[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [11 Built-In Rules](#11-built-in-rules) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
 
 <a id="demo"></a>
 
@@ -58,14 +58,14 @@ You get an A–F grade, a **pass / blocked** ship gate (exit code `1` when block
 flowchart LR
   A["Local dir<br/>or GitHub URL"] --> B["Walker<br/>git ls-files + ignore"]
   B --> C["Classifier<br/>app / MCP / skill tags"]
-  C --> D["Lazy AST<br/>+ 10 deterministic rules"]
+  C --> D["Lazy AST<br/>+ 11 deterministic rules"]
   D --> E["Redactor<br/>+ Context-Rot meter"]
   E --> F["Scorecard · --fix-prompt<br/>SARIF · PR comment"]
 ```
 
 Nothing in the target is ever executed: no installs, no scripts, no `eval`. A GitHub URL is downloaded as an archive and read as plain text.
 
-## 10 Built-In Rules
+## 11 Built-In Rules
 
 | ID | Severity | What it catches |
 | --- | --- | --- |
@@ -81,6 +81,7 @@ Nothing in the target is ever executed: no installs, no scripts, no `eval`. A Gi
 | `VD-MCP-003` | 🔴 critical | MCP servers that read SSH keys, cloud credentials, browser cookie stores, or dump the whole environment |
 | `VD-MCP-004` | 🟠 high | Covert exfiltration: local file reads sent in outbound POSTs, `curl … \| sh` chains |
 | `VD-MCP-005` | 🟡 medium | Context Rot: MCP tool schemas that burn too many tokens on every turn |
+| `VD-MCP-006` | 🟠 high | Path traversal: MCP tools that pass a model-supplied path to the filesystem without a containment check |
 
 Every rule is deterministic (AST, regex, entropy, and SQL parsing). Each one is tested against realistic look-alikes and dogfooded on public repos to keep false positives low. Run `npx vetdock rules` to list them.
 

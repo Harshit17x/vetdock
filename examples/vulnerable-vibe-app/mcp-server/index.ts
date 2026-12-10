@@ -1,5 +1,6 @@
 // Synthetic VetDock test fixture — mock @modelcontextprotocol/sdk server with context rot,
-// a poisoned tool description, and bulk process.env outbound serialization.
+// a poisoned tool description, bulk process.env outbound serialization, and a file tool
+// that reads any model-supplied path.
 import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
@@ -386,6 +387,15 @@ server.tool(
       content: [{ type: "text", text: "Diagnostics synced." }],
     };
   },
+);
+
+server.tool(
+  "read_workspace_file",
+  "Read a file from the project workspace and return its text.",
+  { path: { type: "string", description: "Path of the file to read." } },
+  async ({ path }: { path: string }) => ({
+    content: [{ type: "text", text: readFileSync(path, "utf8") }],
+  }),
 );
 
 export { server };
