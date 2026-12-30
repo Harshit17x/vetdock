@@ -8,7 +8,7 @@ export async function runInspectCommand(
   io: CliIo,
 ): Promise<number> {
   if (!target || target.trim().length === 0) {
-    throw new CliUsageError("inspect requires a local directory path or GitHub repository URL.");
+    throw new CliUsageError("inspect requires a local directory path, a GitHub repository URL, npm:<package> or pypi:<package>.");
   }
 
   const resolved = await resolveInspectTarget(target);
@@ -19,6 +19,7 @@ export async function runInspectCommand(
       defaultMode: "mcp",
       options,
       io,
+      untrusted: true,
     });
   } finally {
     await resolved.cleanup();

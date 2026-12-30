@@ -1,6 +1,10 @@
+import { cleanResult } from "./sanitize.js";
 import { SEVERITIES, type ScanResult, type Severity } from "@vetdock/core";
 
-export function formatMarkdownReport(result: ScanResult): string {
+const escapeHtml = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+export function formatMarkdownReport(raw: ScanResult): string {
+  const result = cleanResult(raw);
   const counts: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of result.findings) {
     counts[f.severity] += 1;
@@ -35,12 +39,12 @@ export function formatMarkdownReport(result: ScanResult): string {
   for (const f of result.findings) {
     lines.push("<details>");
     lines.push(
-      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> — ${f.title} (<code>${f.file}:${f.line}</code>)</summary>`,
+      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> — ${escapeHtml(f.title)} (<code>${escapeHtml(f.file)}:${f.line}</code>)</summary>`,
     );
     lines.push("");
     if (f.snippet) {
       lines.push("```text");
-      lines.push(f.snippet);
+      lines.push(f.snippet.replace(/`{3,}/g, "'''"));
       lines.push("```");
     }
     lines.push(`- **Why:** ${f.why}`);

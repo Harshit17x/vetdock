@@ -4,6 +4,16 @@ import { vdApp002SupabaseRls } from "./app/VD-APP-002-supabase-rls.js";
 import { vdApp003UnauthApiRoute } from "./app/VD-APP-003-unauth-api-route.js";
 import { vdApp004WildcardCors } from "./app/VD-APP-004-wildcard-cors.js";
 import { vdApp005InjectionSinks } from "./app/VD-APP-005-injection-sinks.js";
+import { editDistance, typosquatTarget, vdApp006TyposquatDependency } from "./app/VD-APP-006-typosquat-dependency.js";
+import { vdApp007OpenFirebaseRules } from "./app/VD-APP-007-open-firebase-rules.js";
+import { vdApp008UnsignedPaymentWebhook } from "./app/VD-APP-008-unsigned-payment-webhook.js";
+import {
+  collectDeclaredDependencies,
+  isDependencyManifest,
+  normalizePypiName,
+  type DeclaredDependency,
+  type Ecosystem,
+} from "./utils/dependencies.js";
 import {
   analyzeContextRot,
   estimateFileContextRot,
@@ -18,7 +28,7 @@ import { vdMcp004CovertExfiltration } from "./mcp/VD-MCP-004-covert-exfiltration
 import { vdMcp005ContextRotBloat } from "./mcp/VD-MCP-005-context-rot-bloat.js";
 import { vdMcp006McpPathTraversal } from "./mcp/VD-MCP-006-mcp-path-traversal.js";
 
-export const RULES_VERSION = "0.1.0";
+export const RULES_VERSION = "0.2.0";
 
 export {
   vdApp001ExposedSecrets,
@@ -26,6 +36,14 @@ export {
   vdApp003UnauthApiRoute,
   vdApp004WildcardCors,
   vdApp005InjectionSinks,
+  vdApp006TyposquatDependency,
+  vdApp007OpenFirebaseRules,
+  vdApp008UnsignedPaymentWebhook,
+  collectDeclaredDependencies,
+  isDependencyManifest,
+  normalizePypiName,
+  editDistance,
+  typosquatTarget,
   vdMcp001HiddenPromptInjection,
   vdMcp002ToolPoisoning,
   vdMcp003CredentialStoreAccess,
@@ -36,7 +54,7 @@ export {
   estimateFileContextRot,
   estimateMcpServers,
 };
-export type { FileContextRotEstimate, McpServerContextRotEstimate };
+export type { FileContextRotEstimate, McpServerContextRotEstimate, DeclaredDependency, Ecosystem };
 
 export const APP_RULES: readonly Rule[] = Object.freeze([
   vdApp001ExposedSecrets,
@@ -44,6 +62,9 @@ export const APP_RULES: readonly Rule[] = Object.freeze([
   vdApp003UnauthApiRoute,
   vdApp004WildcardCors,
   vdApp005InjectionSinks,
+  vdApp006TyposquatDependency,
+  vdApp007OpenFirebaseRules,
+  vdApp008UnsignedPaymentWebhook,
 ]);
 
 export const MCP_RULES: readonly Rule[] = Object.freeze([

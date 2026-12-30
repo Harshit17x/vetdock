@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { CliUsageError } from "../config.js";
+import { readBodyCapped } from "./download.js";
+import { downloadTarball, lookupNpm, lookupPypi, parsePackageTarget } from "./registry.js";
 
 const GITHUB_URL_RE =
   /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/(?:tree\/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*))?)?\/?$/;
@@ -10,7 +12,7 @@ const GITHUB_URL_RE =
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
 const MAX_EXTRACTED_FILES = 10_000;
-const FETCH_TIMEOUT_MS = 30_000;
+const FETCH_TIMEOUT_MS = 120_000;
 
 export interface ParsedGitHubTarget {
   readonly owner: string;
@@ -166,6 +168,15 @@ export async function extractTarGzSafely(
 }
 
 export async function fetchGitHubArchive(parsed: ParsedGitHubTarget): Promise<Buffer> {
+  const bytes = await tryFetchGitHubArchive(parsed);
+  if (!bytes) {
+    throw new CliUsageError(`Failed to fetch GitHub repository "${parsed.owner}/${parsed.repo}" (HTTP 404 Not Found).`);
+  }
+  return bytes;
+}
+
+/** Like fetchGitHubArchive, but resolves to null when the repo or ref does not exist (HTTP 404). */
+async function tryFetchGitHubArchive(parsed: ParsedGitHubTarget): Promise<Buffer | null> {
   const refSegment = parsed.ref ? `/${encodeURIComponent(parsed.ref)}` : "";
   const url = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/tarball${refSegment}`;
 
@@ -178,25 +189,26 @@ export async function fetchGitHubArchive(parsed: ParsedGitHubTarget): Promise<Bu
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
+  if (response.status === 404) return null;
+  if (response.status === 403 || response.status === 429) {
+    // The REST API allows 60 unauthenticated requests an hour. The plain archive
+    // download is not counted against it, so fall back to that.
+    const archiveUrl = `https://github.com/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/archive/${parsed.ref ? parsed.ref.split("/").map(encodeURIComponent).join("/") : "HEAD"}.tar.gz`;
+    const fallback = await fetch(archiveUrl, {
+      headers: { "User-Agent": "vetdock-cli" },
+      redirect: "follow",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (fallback.status === 404) return null;
+    if (fallback.ok) return readBodyCapped(fallback, MAX_DOWNLOAD_BYTES, "GitHub archive");
+  }
   if (!response.ok) {
     throw new CliUsageError(
       `Failed to fetch GitHub repository "${parsed.owner}/${parsed.repo}" (HTTP ${response.status} ${response.statusText}).`,
     );
   }
 
-  const contentLengthHeader = response.headers.get("content-length");
-  if (contentLengthHeader) {
-    const contentLength = Number(contentLengthHeader);
-    if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
-      throw new CliUsageError(`GitHub archive exceeds maximum allowed size (${MAX_DOWNLOAD_BYTES} bytes).`);
-    }
-  }
-
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_DOWNLOAD_BYTES) {
-    throw new CliUsageError(`GitHub archive exceeds maximum allowed size (${MAX_DOWNLOAD_BYTES} bytes).`);
-  }
-  return bytes;
+  return readBodyCapped(response, MAX_DOWNLOAD_BYTES, "GitHub archive");
 }
 
 export async function resolveInspectTarget(target: string): Promise<ResolvedInspectTarget> {
@@ -206,14 +218,65 @@ export async function resolveInspectTarget(target: string): Promise<ResolvedInsp
     );
   }
 
+  const pkg = parsePackageTarget(target);
+  if (pkg) {
+    const lookup = pkg.ecosystem === "npm" ? await lookupNpm(pkg.name, pkg.spec) : await lookupPypi(pkg.name, pkg.spec);
+    if (lookup.status === "not-found") {
+      throw new CliUsageError(`${pkg.ecosystem} package "${pkg.name}" does not exist on the public registry.`);
+    }
+    if (lookup.status === "error") throw new CliUsageError(`Could not look up ${pkg.name}: ${lookup.message}`);
+    if (!lookup.pkg.tarballUrl) {
+      throw new CliUsageError(`${pkg.name}@${lookup.pkg.version} has no source archive (.tar.gz) to inspect.`);
+    }
+    const tempDir = await mkdtemp(join(tmpdir(), "vetdock-inspect-"));
+    try {
+      await extractTarGzSafely(await downloadTarball(lookup.pkg.tarballUrl), tempDir, true);
+      return {
+        rootDir: tempDir,
+        displayTarget: `${pkg.ecosystem}:${lookup.pkg.name}@${lookup.pkg.version}`,
+        cleanup: async () => {
+          await rm(tempDir, { recursive: true, force: true });
+        },
+      };
+    } catch (error) {
+      await rm(tempDir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   const github = parseGitHubUrl(target);
   if (github) {
     const tempDir = await mkdtemp(join(tmpdir(), "vetdock-inspect-"));
     try {
-      const archive = await fetchGitHubArchive(github);
+      // `/tree/main/src/filesystem` is a branch followed by a folder, but branch names can contain
+      // slashes too: try the longest ref first and treat whatever is left as a subdirectory.
+      const segments = github.ref ? github.ref.split("/") : [];
+      let archive: Buffer | null = null;
+      let subPath = "";
+      if (segments.length === 0) {
+        archive = await fetchGitHubArchive(github);
+      } else {
+        for (let take = segments.length; take >= 1 && !archive; take -= 1) {
+          archive = await tryFetchGitHubArchive({ ...github, ref: segments.slice(0, take).join("/") });
+          if (archive) subPath = segments.slice(take).join("/");
+        }
+        if (!archive) {
+          throw new CliUsageError(
+            `Failed to fetch GitHub repository "${github.owner}/${github.repo}" at "${github.ref}" (HTTP 404 Not Found).`,
+          );
+        }
+      }
       await extractTarGzSafely(archive, tempDir, true);
+      let rootDir = tempDir;
+      if (subPath) {
+        const candidate = resolve(tempDir, subPath);
+        if (!candidate.startsWith(resolve(tempDir) + sep)) throw new CliUsageError(`Invalid path in URL: "${subPath}"`);
+        const info = await stat(candidate).catch(() => null);
+        if (!info?.isDirectory()) throw new CliUsageError(`Folder "${subPath}" not found in ${github.owner}/${github.repo}.`);
+        rootDir = candidate;
+      }
       return {
-        rootDir: tempDir,
+        rootDir,
         displayTarget: target,
         cleanup: async () => {
           await rm(tempDir, { recursive: true, force: true });

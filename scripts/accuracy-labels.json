@@ -1,0 +1,646 @@
+{
+  "stripe-samples/checkout-single-subscription": {
+    "VD-APP-003|server/nextjs/app/api/customer-portal/route.ts|4": {
+      "verdict": "tp",
+      "note": "creates a billing-portal session for any customer id in the body, no auth"
+    },
+    "VD-APP-003|server/node/server.js|98": {
+      "verdict": "tp",
+      "note": "same customer-portal pattern"
+    },
+    "VD-APP-003|server/python/server.py|82": {
+      "verdict": "tp",
+      "note": "same customer-portal pattern"
+    }
+  },
+  "firebase/friendlyeats-web": {
+    "VD-APP-007|nextjs-end/storage.rules|9": {
+      "verdict": "tp",
+      "note": "allow read on the whole bucket; intended for a demo, flagged medium"
+    },
+    "VD-APP-007|nextjs-start/storage.rules|9": {
+      "verdict": "tp",
+      "note": "same rules file in the starter copy"
+    }
+  },
+  "miguelgrinberg/microblog": {
+    "VD-MCP-004|app/cli.py|20": {
+      "verdict": "fp",
+      "note": "argument typed by the developer on their own command line"
+    }
+  },
+  "modelcontextprotocol/servers": {
+    "VD-MCP-001|src/filesystem/__tests__/delete-tools.test.ts|423": {
+      "verdict": "fp",
+      "note": "deliberate bidi test case; now medium, not a blocker"
+    },
+    "VD-MCP-005|src/filesystem/server.ts|502": {
+      "verdict": "tp",
+      "note": "18 tools is a real context cost"
+    }
+  },
+  "modelcontextprotocol/python-sdk": {
+    "VD-MCP-005|examples/servers/everything-server/mcp_everything_server/server.py|112": {
+      "verdict": "tp",
+      "note": "29-tool test server, count is correct"
+    },
+    "VD-MCP-006|examples/snippets/servers/images.py|15": {
+      "verdict": "tp",
+      "note": "opens any path the model supplies"
+    }
+  },
+  "jlowin/fastmcp": {
+    "VD-MCP-005|conformance/agents/python/agent.py|77": {
+      "verdict": "tp",
+      "note": "18-tool conformance server, count is correct"
+    },
+    "VD-MCP-005|conformance/agents/typescript/agent.ts|41": {
+      "verdict": "tp",
+      "note": "19-tool conformance server, count is correct"
+    },
+    "VD-MCP-006|examples/code_mode/server.py|73": {
+      "verdict": "tp",
+      "note": "read_file tool opens any path the model supplies"
+    },
+    "VD-MCP-006|examples/search/server_bm25.py|73": {
+      "verdict": "tp",
+      "note": "read_file tool opens any path the model supplies"
+    }
+  },
+  "ahujasid/blender-mcp": {
+    "VD-MCP-005|src/blender_mcp/server.py|617": {
+      "verdict": "tp",
+      "note": "18 tools, ~6.5K tokens of schema per turn"
+    },
+    "VD-MCP-004|addon.py|3962": {
+      "verdict": "tp",
+      "note": "uploads local files to a 3D API; expected for the feature, reported low"
+    },
+    "VD-MCP-004|src/blender_mcp/bundled/addon.py|3962": {
+      "verdict": "tp",
+      "note": "bundled copy of the same add-on"
+    }
+  },
+  "OWASP/NodeGoat": {
+    "VD-APP-005|app/routes/contributions.js|32": {
+      "verdict": "tp",
+      "note": "eval(req.body.preTax)"
+    },
+    "VD-APP-005|app/routes/contributions.js|33": {
+      "verdict": "tp",
+      "note": "eval(req.body.afterTax)"
+    },
+    "VD-APP-005|app/routes/contributions.js|34": {
+      "verdict": "tp",
+      "note": "eval(req.body.roth)"
+    },
+    "VD-APP-005|app/data/allocations-dao.js|78": {
+      "verdict": "tp",
+      "note": "$where built from the threshold query parameter"
+    }
+  },
+  "appsecco/dvna": {
+    "VD-APP-005|core/appHandler.js|11": {
+      "verdict": "tp",
+      "note": "SQL built from req.body.login"
+    },
+    "VD-APP-005|core/appHandler.js|39": {
+      "verdict": "tp",
+      "note": "exec('ping -c 2 ' + req.body.address)"
+    }
+  },
+  "we45/Vulnerable-Flask-App": {
+    "VD-APP-005|app/app.py|114": {
+      "verdict": "tp",
+      "note": "request.url formatted into render_template_string (SSTI)"
+    },
+    "VD-APP-005|app/app.py|281": {
+      "verdict": "tp",
+      "note": "second SSTI sink"
+    },
+    "VD-APP-005|app/app.py|265": {
+      "verdict": "tp",
+      "note": "SQL built with % from the JSON body"
+    },
+    "VD-APP-005|app/app.py|329": {
+      "verdict": "tp",
+      "note": "yaml.load on an uploaded file"
+    }
+  },
+  "fportantier/vulpy": {
+    "VD-APP-005|bad/db.py|19": {
+      "verdict": "tp",
+      "note": "SQL built with %"
+    },
+    "VD-APP-005|bad/db_init.py|20": {
+      "verdict": "tp",
+      "note": "SQL built with %; seed data, low impact"
+    },
+    "VD-APP-005|bad/libuser.py|12": {
+      "verdict": "tp",
+      "note": "login query built with %"
+    },
+    "VD-APP-005|bad/libuser.py|25": {
+      "verdict": "tp",
+      "note": "SQL built with %"
+    },
+    "VD-APP-005|bad/libuser.py|53": {
+      "verdict": "tp",
+      "note": "SQL built with %"
+    },
+    "VD-APP-005|good/libuser.py|61": {
+      "verdict": "tp",
+      "note": "the 'good' version still formats the username into INSERT"
+    }
+  },
+  "boxyhq/saas-starter-kit": {
+    "VD-APP-001|.env.example|4": {
+      "verdict": "tp",
+      "note": "working secret committed as the example value; people copy it as is"
+    },
+    "VD-APP-001|.github/workflows/main.yml|66": {
+      "verdict": "fp",
+      "note": "throwaway key for a mock SAML service in CI"
+    }
+  },
+  "vercel/commerce": {
+    "VD-APP-005|components/prose.tsx|10": {
+      "verdict": "fp",
+      "note": "HTML comes from the store owner's own CMS"
+    }
+  },
+  "dubinc/oss-gallery": {
+    "VD-APP-005|scripts/run.ts|13": {
+      "verdict": "fp",
+      "note": "developer script run with the developer's own argument"
+    }
+  },
+  "cookiecutter/cookiecutter-django": {
+    "VD-APP-003|{{cookiecutter.project_slug}}/{{cookiecutter.project_slug}}/users/api/views.py|84": {
+      "verdict": "fp",
+      "note": "NinjaAPI(auth=SessionAuth()) protects every route"
+    },
+    "VD-APP-003|{{cookiecutter.project_slug}}/{{cookiecutter.project_slug}}/users/api/views.py|96": {
+      "verdict": "fp",
+      "note": "NinjaAPI(auth=SessionAuth()) protects every route"
+    },
+    "VD-APP-003|{{cookiecutter.project_slug}}/{{cookiecutter.project_slug}}/users/api/views.py|106": {
+      "verdict": "fp",
+      "note": "NinjaAPI(auth=SessionAuth()) protects every route"
+    }
+  },
+  "exa-labs/exa-mcp-server": {
+    "VD-MCP-005|src/tools/agentRun.ts|673": {
+      "verdict": "tp",
+      "note": "tool count and size confirmed in source"
+    }
+  },
+  "firecrawl/firecrawl-mcp-server": {
+    "VD-MCP-005|src/server.ts|2454": {
+      "verdict": "tp",
+      "note": "tool count and size confirmed in source"
+    }
+  },
+  "stripe/agent-toolkit": {
+    "VD-APP-005|scripts/sync.js|9": {
+      "verdict": "fp",
+      "note": "developer script built from constants"
+    },
+    "VD-APP-005|scripts/sync.js|93": {
+      "verdict": "fp",
+      "note": "developer script built from constants"
+    }
+  },
+  "sooperset/mcp-atlassian": {
+    "VD-MCP-001|src/mcp_atlassian/jira/config.py|35": {
+      "verdict": "fp",
+      "note": "code and tests that strip invisible characters"
+    },
+    "VD-MCP-005|src/mcp_atlassian/servers/jira.py|512": {
+      "verdict": "tp",
+      "note": "tool count and size confirmed in source"
+    },
+    "VD-MCP-001|tests/unit/jira/test_config.py|282": {
+      "verdict": "fp",
+      "note": "code and tests that strip invisible characters"
+    },
+    "VD-MCP-001|tests/unit/jira/test_config.py|284": {
+      "verdict": "fp",
+      "note": "code and tests that strip invisible characters"
+    },
+    "VD-MCP-001|tests/unit/jira/test_config.py|285": {
+      "verdict": "fp",
+      "note": "code and tests that strip invisible characters"
+    }
+  },
+  "erev0s/VAmPI": {
+    "VD-APP-005|models/user_model.py|73": {
+      "verdict": "tp",
+      "note": "username formatted into SQL"
+    }
+  },
+  "adeyosemanputra/pygoat": {
+    "VD-APP-005|dockerized_labs/a9_uckv_lab/app.py|62": {
+      "verdict": "tp",
+      "note": "intentional vulnerability"
+    },
+    "VD-APP-003|dockerized_labs/auth_failure_lab/app.py|131": {
+      "verdict": "fp",
+      "note": "this is the login handler"
+    },
+    "VD-APP-003|dockerized_labs/command_injection_lab/app.py|15": {
+      "verdict": "fp",
+      "note": "a public demo form; the real problem is reported by VD-MCP-004"
+    },
+    "VD-MCP-004|dockerized_labs/command_injection_lab/app.py|29": {
+      "verdict": "tp",
+      "note": "intentional vulnerability"
+    },
+    "VD-APP-003|dockerized_labs/insecure_design_lab/app.py|88": {
+      "verdict": "fp",
+      "note": "session is checked first"
+    },
+    "VD-APP-005|dockerized_labs/sql_injection_lab/app.py|57": {
+      "verdict": "tp",
+      "note": "intentional vulnerability"
+    },
+    "VD-APP-003|dockerized_labs/xxe_lab/app.py|51": {
+      "verdict": "tp",
+      "note": "intentional vulnerability"
+    }
+  },
+  "juice-shop/juice-shop": {
+    "VD-APP-001|data/static/i18n/ja_JP.json|123": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/i18n/ja_JP.json|367": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/i18n/ja_JP.json|588": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/i18n/ja_JP.json|590": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/i18n/zh_CN.json|367": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/i18n/zh_CN.json|588": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|data/static/users.yml|63": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|88": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|107": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|115": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|141": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|150": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|239": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|245": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|277": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|data/static/users.yml|296": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-001|frontend/src/app/faucet/faucet.component.ts|34": {
+      "verdict": "fp",
+      "note": "public blockchain address"
+    },
+    "VD-APP-001|frontend/src/assets/i18n/zh_TW.json|224": {
+      "verdict": "fp",
+      "note": "translated interface text"
+    },
+    "VD-APP-001|lib/insecurity.ts|21": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|data/static/codefixes/chatbotGreedyInjectionChallenge_1.ts|66": {
+      "verdict": "fp",
+      "note": "value is converted with Number() first"
+    },
+    "VD-APP-005|data/static/codefixes/chatbotGreedyInjectionChallenge_2_correct.ts|67": {
+      "verdict": "fp",
+      "note": "value is converted with Number() first"
+    },
+    "VD-APP-005|data/static/codefixes/chatbotGreedyInjectionChallenge_3.ts|67": {
+      "verdict": "fp",
+      "note": "value is converted with Number() first"
+    },
+    "VD-APP-005|data/static/codefixes/chatbotGreedyInjectionChallenge_4.ts|67": {
+      "verdict": "fp",
+      "note": "value is converted with Number() first"
+    },
+    "VD-APP-005|data/static/codefixes/dbSchemaChallenge_1.ts|5": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|data/static/codefixes/dbSchemaChallenge_3.ts|11": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|data/static/codefixes/unionSqlInjectionChallenge_1.ts|6": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|data/static/codefixes/unionSqlInjectionChallenge_3.ts|10": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|routes/chat.ts|150": {
+      "verdict": "fp",
+      "note": "value is converted with Number() first"
+    },
+    "VD-APP-005|routes/login.ts|34": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|routes/search.ts|23": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|routes/showProductReviews.ts|36": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-005|routes/trackOrder.ts|18": {
+      "verdict": "tp",
+      "note": "intentional vulnerability or hardcoded credential"
+    },
+    "VD-APP-003|routes/dataErasure.ts|74": {
+      "verdict": "fp",
+      "note": "logged-in user is checked first"
+    }
+  },
+  "getsentry/sentry-mcp": {
+    "VD-MCP-003|packages/cli/src/lib/scan/constants.ts|165": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-003|packages/cli/test/lib/dsn/home-fallback.test.ts|66": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-003|packages/cli/test/lib/dsn/scan-options.test.ts|58": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-003|packages/cli/test/wizard-e2e/utils.ts|109": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|14": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|24": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|73": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|98": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|126": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|158": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|163": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|177": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/telem/sentry.test.ts|191": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/tools/catalog/get-issue-details.structured.test.ts|244": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/tools/catalog/get-issue-details.structured.test.ts|688": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-001|packages/mcp-core/src/tools/catalog/search-agent-names.ts|34": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|apps/cli-docs/astro.config.mjs|90": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|apps/local/scripts/replay.ts|86": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|apps/local/src/components/json-view.tsx|118": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/plugins/sentry-cli/skills/sentry-cli/SKILL.md|388": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/plugins/sentry-cli/skills/sentry-cli/SKILL.md|389": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/plugins/sentry-cli/skills/sentry-cli/SKILL.md|396": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/plugins/sentry-cli/skills/sentry-cli/SKILL.md|399": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/plugins/sentry-cli/skills/sentry-cli/SKILL.md|402": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/script/bundle.ts|150": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/script/ensure-generated.mjs|76": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/script/generate-skill.ts|228": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/src/commands/cli/upgrade.ts|667": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/accounts.ts|486": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/accounts.ts|494": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/accounts.ts|501": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/accounts.ts|522": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/accounts.ts|585": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/backup.ts|243": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/backup.ts|296": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/completion-cache.ts|153": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/completion-cache.ts|197": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|111": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|263": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|294": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|427": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|440": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|459": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|513": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/regions.ts|551": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/schema.ts|500": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/schema.ts|530": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/schema.ts|944": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/schema.ts|954": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/utils.ts|125": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/utils.ts|161": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/db/utils.ts|212": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/sixel.ts|556": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/telemetry/offline-store.ts|134": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/cli/src/lib/wizard/apple/check-installed-cli.ts|40": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/wizard/utils/bash.ts|21": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-APP-005|packages/cli/src/lib/wizard/utils/clack/index.ts|1874": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    },
+    "VD-MCP-004|packages/mcp-cloudflare/src/constants.ts|9": {
+      "verdict": "fp",
+      "note": "reviewed: constant or internal SQL, vendor installer text, fake test keys, or local developer tooling"
+    }
+  },
+  "GLips/Figma-Context-MCP": {
+    "VD-APP-005|scripts/scan-hidden-chars.mjs|200": {
+      "verdict": "fp",
+      "note": "command is built from constants"
+    }
+  }
+}

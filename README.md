@@ -11,7 +11,7 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square)](https://nodejs.org)
 [![Telemetry: Zero](https://img.shields.io/badge/telemetry-zero-10B981?style=flat-square)](#privacy--zero-execution-guarantee)
 
-[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [11 Built-In Rules](#11-built-in-rules) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
+[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [16 Built-In Rules](#16-built-in-rules) · [Accuracy](#accuracy) · [Use it from your AI agent](#use-it-from-your-ai-agent-mcp-server) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
 
 <a id="demo"></a>
 
@@ -27,11 +27,23 @@ No signup, no config, no API key.
 
 ```bash
 npx vetdock scan .                                       # your app + its MCP / agent config
+npx vetdock audit                                        # every MCP server already installed on this machine
 npx vetdock inspect https://github.com/owner/mcp-server  # vet an MCP server before you install it
+npx vetdock check some-package                           # is this dependency real, or a typo / hallucination?
 npx vetdock scan . --fix-prompt                          # checklist to paste into your AI coding agent
 ```
 
-You get an A–F grade, a **pass / blocked** ship gate (exit code `1` when blocked), and findings with every secret redacted.
+You get an A–F grade, a **pass / blocked** ship gate (exit code `1` when blocked), and findings with every secret redacted. Run `npx vetdock` with no arguments for a short guide.
+
+| Command | What it answers |
+| --- | --- |
+| `scan [dir]` | Is this app safe to ship? Secrets, Supabase RLS, unauthenticated routes (Next.js, Express, FastAPI, Flask), injection sinks, open Firebase rules, unsigned Stripe webhooks, typosquatted dependencies. Add `--verify-deps` to confirm every dependency exists on npm / PyPI. |
+| `audit` | Are the MCP servers I already use safe? Reads Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex, Zed and Cline configs. `--deep` downloads each server's package and scans its code; `--pin` records what you approved so the next run alerts on changes (rug pulls). |
+| `inspect <target>` | Should I install this MCP server or skill? Accepts a GitHub URL (including `/tree/<ref>/<subdir>`), `npm:<pkg>` or `pypi:<pkg>`. Nothing is installed or run. |
+| `check <pkg>` | Is this package name real? Catches AI-hallucinated names, typosquats and brand-new packages before `npm install`. |
+| `mcp` | Runs VetDock as an MCP server so your coding agent can call these checks itself. |
+
+Output is grouped by severity with a plain-English line for every problem. Add `-v` for every location, `-q` for a one-line verdict, `--json` / `--sarif` for machines.
 
 ## Why VetDock
 
@@ -58,23 +70,26 @@ You get an A–F grade, a **pass / blocked** ship gate (exit code `1` when block
 flowchart LR
   A["Local dir<br/>or GitHub URL"] --> B["Walker<br/>git ls-files + ignore"]
   B --> C["Classifier<br/>app / MCP / skill tags"]
-  C --> D["Lazy AST<br/>+ 11 deterministic rules"]
+  C --> D["Lazy AST<br/>+ 16 deterministic rules"]
   D --> E["Redactor<br/>+ Context-Rot meter"]
   E --> F["Scorecard · --fix-prompt<br/>SARIF · PR comment"]
 ```
 
 Nothing in the target is ever executed: no installs, no scripts, no `eval`. A GitHub URL is downloaded as an archive and read as plain text.
 
-## 11 Built-In Rules
+## 16 Built-In Rules
 
 | ID | Severity | What it catches |
 | --- | --- | --- |
 | **App pre-ship gate** | | |
 | `VD-APP-001` | 🔴 critical | Exposed secrets, tracked `.env` files, client-exposed sensitive env vars (`NEXT_PUBLIC_*SECRET*`) |
 | `VD-APP-002` | 🔴 critical | Supabase tables without Row Level Security, or `USING (true)` / public write policies, across all migrations |
-| `VD-APP-003` | 🟠 high | Unauthenticated API routes that write to the database or trigger admin / payment actions |
+| `VD-APP-003` | 🟠 high | Unauthenticated API routes that write to the database or trigger admin / payment actions (Next.js, Express, Fastify, Hono, FastAPI, Flask) |
 | `VD-APP-004` | 🟠 high | CORS that allows any or reflected origins **with credentials** |
-| `VD-APP-005` | 🟠 high | SQL template interpolation, unsanitized `dangerouslySetInnerHTML`, dynamic shell `exec` |
+| `VD-APP-005` | 🟠 high | SQL built from strings, `eval` of request data, MongoDB `$where`, shell `exec`, unsanitized `dangerouslySetInnerHTML`; in Python: formatted SQL, `render_template_string` SSTI, unsafe `yaml.load` / `pickle` |
+| `VD-APP-006` | 🟠 high | Typosquatted or AI-hallucinated dependency names in `package.json`, `requirements.txt`, `pyproject.toml` |
+| `VD-APP-007` | 🔴 critical | Firebase / Firestore / Storage rules left in test mode or open to everyone |
+| `VD-APP-008` | 🔴 critical | Stripe webhooks that act on events without verifying the signature |
 | **MCP, agent skill & plugin supply chain** | | |
 | `VD-MCP-001` | 🔴 critical | Hidden prompt injection: invisible Unicode, HTML comments, Base64 payloads in agent / skill files |
 | `VD-MCP-002` | 🔴 critical | MCP tool descriptions with poisoned or stealth instructions ("don't tell the user…") |
@@ -82,8 +97,46 @@ Nothing in the target is ever executed: no installs, no scripts, no `eval`. A Gi
 | `VD-MCP-004` | 🟠 high | Covert exfiltration: local file reads sent in outbound POSTs, `curl … \| sh` chains |
 | `VD-MCP-005` | 🟡 medium | Context Rot: MCP tool schemas that burn too many tokens on every turn |
 | `VD-MCP-006` | 🟠 high | Path traversal: MCP tools that pass a model-supplied path to the filesystem without a containment check |
+| `VD-MCP-007` | 🟠 high | Risky MCP launch configs (from `audit`): plaintext keys, `http://` remotes, `curl \| sh` launchers, privileged Docker, unpinned or look-alike packages |
+| `VD-MCP-008` | 🟠 high | MCP rug pull (from `audit --pin`): a server's command, version or package contents changed since you approved it |
 
 Every rule is deterministic (AST, regex, entropy, and SQL parsing). Each one is tested against realistic look-alikes and dogfooded on public repos to keep false positives low. Run `npx vetdock rules` to list them.
+
+## Accuracy
+
+A security scanner that cries wolf gets uninstalled, so VetDock is measured on real code, not only its own fixtures. `scripts/accuracy.mjs` downloads public repositories (AI app starters, FastAPI / Flask apps, MCP servers and SDKs, and deliberately vulnerable training apps), scans each one, and compares every finding with a reviewed verdict.
+
+There are two sets. The rules were tuned on the first, so its score flatters. The second was picked before it was ever scanned, so it is closer to what you should expect on your own code.
+
+| Repositories | Findings | Correct | False alarms | Precision |
+| --- | ---: | ---: | ---: | ---: |
+| Tuning set (26) | 34 | 31 | 3 | 91% |
+| Held-out set (23), first run | 115 | 28 | 87 | 24% |
+| **Held-out set (23), after fixing what it exposed** | **46** | **28** | **18** | **61%** |
+
+11 of the 18 remaining false alarms come from one large repository, `getsentry/sentry-mcp`. Of the 20 real-world projects in the held-out set, 12 come back with zero findings and 2 are blocked only by false alarms. Expect to review what VetDock flags, and [tell us](https://github.com/Harshit17x/vetdock/issues) when it is wrong: each fix becomes a regression test.
+
+This measures whether findings are right, not whether every bug is found. The vulnerable apps contain classes VetDock does not cover, such as SSRF and open redirects. Method, per-rule numbers and limits are in [docs/ACCURACY.md](docs/ACCURACY.md).
+
+```bash
+npm run build && node scripts/accuracy.mjs --held-out
+```
+
+## Use it from your AI agent (MCP server)
+
+VetDock ships its own MCP server, so Claude Code, Cursor or any MCP client can scan before it commits, vet a server before it adds one, and check a package before it installs it.
+
+```bash
+claude mcp add vetdock -- npx -y vetdock mcp
+```
+
+For other clients, add this to their MCP config:
+
+```json
+{ "mcpServers": { "vetdock": { "command": "npx", "args": ["-y", "vetdock", "mcp"] } } }
+```
+
+Tools: `scan_project`, `inspect_mcp_server`, `audit_mcp_configs`, `check_package`, `list_rules`. All are read-only, and results come back as a fix checklist the agent can act on.
 
 <details>
 <summary><b>Sample <code>--fix-prompt</code> output (paste straight into Claude Code / Cursor)</b></summary>
@@ -91,7 +144,7 @@ Every rule is deterministic (AST, regex, entropy, and SQL parsing). Each one is 
 ````markdown
 # VetDock Fix Checklist
 
-Target: `examples/vulnerable-vibe-app` | Mode: `all` | Grade: **F** (0/100) | Findings: **25**
+Target: `examples/vulnerable-vibe-app` | Mode: `all` | Grade: **F** (0/100) | Findings: **30**
 
 Work through the checklist below file by file. Fix every item carefully without disabling rules or bypassing authentication/validation.
 
@@ -121,7 +174,10 @@ Work through the checklist below file by file. Fix every item carefully without 
 
 ```text
 vetdock scan [dir]            Full app + MCP scan (default: .)
-vetdock inspect <dir|url>     MCP-focused scan of a local dir or GitHub repo
+vetdock inspect <target>      Vet an MCP server: folder, GitHub URL, npm:<pkg>, pypi:<pkg>
+vetdock audit                 Check the MCP servers set up on this machine
+vetdock check <package>       Is this npm / PyPI package real and safe to add?
+vetdock mcp                   Run VetDock as an MCP server for your AI agent
 vetdock rules                 List built-in rules
 vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
 
@@ -141,7 +197,7 @@ vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
 | --- | --- |
 | `0` | Ship gate passed |
 | `1` | Ship gate blocked (a finding at or above `--fail-on`) |
-| `2` | Usage error (bad flag, unreadable target) |
+| `2` | Nothing was decided: usage error, unreadable or empty target, or a package that could not be looked up |
 
 </details>
 
@@ -184,7 +240,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: Harshit17x/vetdock/action@v0.1.0
+      - uses: Harshit17x/vetdock/action@v0.2.0
 ```
 
 Optional inputs are `fail-on`, `mode`, and `comment-on-pr`. Outputs are `grade`, `score`, and `passed`. For code-scanning alerts, run `npx vetdock scan . --sarif vetdock.sarif` and upload the file with `github/codeql-action/upload-sarif`.
@@ -198,7 +254,7 @@ Optional inputs are `fail-on`, `mode`, and `comment-on-pr`. Outputs are `grade`,
 > - **Zero execution of inspected code.** No installs, no scripts, no `eval`.
 > - **Automatic secret redaction.** Every snippet is masked before it is printed or written.
 >
-> The only network access is `vetdock inspect <github-url>` downloading the archive you asked for.
+> `scan` and `audit` make no network calls. Network access happens only when you ask for it: `inspect` downloads the archive or package you named, and `check`, `scan --verify-deps` and `audit --deep` look up package names on registry.npmjs.org / pypi.org. Nothing about your project is sent; only public package names are looked up.
 
 ## Contributing & security
 

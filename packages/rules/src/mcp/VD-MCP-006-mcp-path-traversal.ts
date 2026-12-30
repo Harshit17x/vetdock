@@ -122,7 +122,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
 
 const PY_TOOL_DECORATOR = /^\s*@\s*[\w.]*\btool\s*(?:\(.*\))?\s*$/;
 const PY_DEF = /^(\s*)(?:async\s+)?def\s+\w+\s*\(([^)]*)\)/;
-const PY_GUARD = /\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
+const PY_GUARD = /\.parents?\s*(?:!=|==)|\b(?:not\s+)?in\s+[\w.()]+\.parents\b|\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
 
 function pyParams(signature: string): string[] {
   return signature

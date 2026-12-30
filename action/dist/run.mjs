@@ -5,6 +5,9 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
 var __commonJS = (cb, mod) => function __require2() {
   return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
 };
@@ -24,6 +27,47 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
+
+// packages/core/dist/version.js
+var VERSION;
+var init_version = __esm({
+  "packages/core/dist/version.js"() {
+    "use strict";
+    VERSION = "0.2.0";
+  }
+});
+
+// packages/core/dist/types.js
+var SEVERITIES, SEVERITY_RANK, RULE_CATEGORIES, SCAN_MODES, DEFAULT_CONFIG;
+var init_types = __esm({
+  "packages/core/dist/types.js"() {
+    "use strict";
+    SEVERITIES = ["critical", "high", "medium", "low", "info"];
+    SEVERITY_RANK = Object.freeze({
+      critical: 4,
+      high: 3,
+      medium: 2,
+      low: 1,
+      info: 0
+    });
+    RULE_CATEGORIES = [
+      "secrets",
+      "auth-rls",
+      "web-security",
+      "mcp-supply-chain",
+      "prompt-injection",
+      "context-rot",
+      "supply-chain"
+    ];
+    SCAN_MODES = ["app", "mcp", "all"];
+    DEFAULT_CONFIG = Object.freeze({
+      failOn: "high",
+      ignoreRules: Object.freeze([]),
+      ignorePaths: Object.freeze([]),
+      contextRotThresholdTokens: 2500
+    });
+  }
+});
 
 // node_modules/@babel/parser/lib/index.js
 var require_lib = __commonJS({
@@ -14983,6 +15027,625 @@ var require_lib = __commonJS({
   }
 });
 
+// packages/core/dist/parsers/js-ast.js
+function baseName(filePath) {
+  const cut = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  return filePath.slice(cut + 1).toLowerCase();
+}
+function extensionOf(base) {
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot) : "";
+}
+function isJsTsPath(filePath) {
+  return JS_TS_EXTENSIONS.has(extensionOf(baseName(filePath)));
+}
+function parseAttemptsFor(filePath) {
+  const base = baseName(filePath);
+  switch (extensionOf(base)) {
+    case ".ts":
+    case ".mts":
+    case ".cts":
+      return DECLARATION_FILE_RE.test(base) ? [DTS, TS] : [TS, TSX];
+    case ".tsx":
+      return [TSX];
+    case ".js":
+    case ".jsx":
+    case ".mjs":
+    case ".cjs":
+      return [JS, TSX];
+    default:
+      return null;
+  }
+}
+function parseWithFallback(content, attempts) {
+  for (const plugins of attempts) {
+    try {
+      return (0, import_parser.parse)(content, { ...BASE_OPTIONS, plugins: [...plugins] });
+    } catch {
+    }
+  }
+  return null;
+}
+function createLazyAstGetter(content, filePath) {
+  if (typeof content !== "string" || typeof filePath !== "string")
+    return alwaysNull;
+  const attempts = parseAttemptsFor(filePath);
+  if (attempts === null)
+    return alwaysNull;
+  let parsed = false;
+  let cached = null;
+  return () => {
+    if (!parsed) {
+      cached = parseWithFallback(content, attempts);
+      parsed = true;
+    }
+    return cached;
+  };
+}
+var import_parser, JS_TS_EXTENSIONS, JS, TS, TSX, DTS, BASE_OPTIONS, DECLARATION_FILE_RE, alwaysNull;
+var init_js_ast = __esm({
+  "packages/core/dist/parsers/js-ast.js"() {
+    "use strict";
+    import_parser = __toESM(require_lib(), 1);
+    JS_TS_EXTENSIONS = /* @__PURE__ */ new Set([
+      ".js",
+      ".jsx",
+      ".ts",
+      ".tsx",
+      ".mjs",
+      ".cjs",
+      ".mts",
+      ".cts"
+    ]);
+    JS = ["jsx", "decorators-legacy"];
+    TS = ["typescript", "decorators-legacy"];
+    TSX = ["typescript", "jsx", "decorators-legacy"];
+    DTS = [["typescript", { dts: true }], "decorators-legacy"];
+    BASE_OPTIONS = Object.freeze({
+      sourceType: "unambiguous",
+      errorRecovery: true,
+      // CommonJS modules may `return` at top level; Node wraps them in a function.
+      allowReturnOutsideFunction: true
+    });
+    DECLARATION_FILE_RE = /\.d\.[cm]?ts$/;
+    alwaysNull = () => null;
+  }
+});
+
+// packages/core/dist/redactor.js
+function maskSecret(value) {
+  const chars = Array.from(String(value));
+  if (chars.length <= MASK_FULL_MAX_LENGTH)
+    return MASK;
+  return chars.slice(0, MASK_KEEP_CHARS).join("") + MASK + chars.slice(-MASK_KEEP_CHARS).join("");
+}
+function shannonEntropy(value) {
+  const chars = Array.from(value);
+  if (chars.length === 0)
+    return 0;
+  const counts = /* @__PURE__ */ new Map();
+  for (const ch of chars)
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const n of counts.values()) {
+    const p = n / chars.length;
+    bits -= p * Math.log2(p);
+  }
+  return bits;
+}
+function redactSnippet(snippet) {
+  if (typeof snippet !== "string")
+    return "";
+  if (snippet.length === 0)
+    return snippet;
+  try {
+    let text = snippet;
+    text = redactPemPrivateKeys(text);
+    text = redactPatterns(text, PROVIDER_TOKEN_PATTERNS);
+    text = redactPatterns(text, JWT_PATTERNS);
+    text = redactPatterns(text, URL_CREDENTIAL_PATTERNS);
+    text = redactAuthSchemeCredentials(text);
+    text = redactSensitiveAssignments(text);
+    text = redactSensitiveCliFlags(text);
+    text = redactHighEntropyTokens(text);
+    return text;
+  } catch {
+    return WITHHELD;
+  }
+}
+function groupsOf(args) {
+  const last = args[args.length - 1];
+  return typeof last === "object" && last !== null ? last : {};
+}
+function redactPatterns(text, patterns) {
+  let out = text;
+  for (const pattern of patterns) {
+    out = out.replace(pattern, (match, ...args) => {
+      const { head = "", secret } = groupsOf(args);
+      return secret === void 0 ? maskSecret(match) : head + maskSecret(secret);
+    });
+  }
+  return out;
+}
+function redactPemPrivateKeys(text) {
+  return text.replace(PEM_PRIVATE_KEY_RE, (match, ...args) => {
+    const { begin = "", body = "", end = "" } = groupsOf(args);
+    return body.trim() === "" ? match : begin + body.replace(/[^\r\n]+/g, MASK) + end;
+  });
+}
+function redactAuthSchemeCredentials(text) {
+  return text.replace(AUTH_SCHEME_RE, (match, ...args) => {
+    const { head = "", secret = "" } = groupsOf(args);
+    const credentialLike = /\d/.test(secret) || secret.length >= 20;
+    return credentialLike ? head + maskSecret(secret) : match;
+  });
+}
+function splitKeyWords(rawKey) {
+  return rawKey.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toUpperCase().split(/[^A-Z0-9]+/).filter((word) => word.length > 0);
+}
+function isSensitiveKey(rawKey) {
+  const key = rawKey.length > MAX_KEY_LENGTH ? rawKey.slice(-MAX_KEY_LENGTH) : rawKey;
+  const words = splitKeyWords(key).filter((word) => !NON_SECRET_WORDS.has(word));
+  const last = words[words.length - 1];
+  if (last === void 0 || METADATA_SUFFIXES.has(last))
+    return false;
+  const compact = words.join("");
+  if (STRONG_KEY_MARKERS.some((marker) => compact.includes(marker)))
+    return true;
+  return words.some((word, i) => {
+    if (!WEAK_KEY_WORDS.has(word))
+      return false;
+    const qualifier = i > 0 ? words[i - 1] : void 0;
+    return qualifier === void 0 || !BENIGN_KEY_QUALIFIERS.has(qualifier);
+  });
+}
+function isLoneWeakKey(rawKey) {
+  if (rawKey.length > MAX_KEY_LENGTH)
+    return false;
+  const words = splitKeyWords(rawKey);
+  return words.length === 1 && WEAK_KEY_WORDS.has(words[0] ?? "");
+}
+function isDelimitedWordSequence(value) {
+  const segments = value.split(/[-_.:/]+/);
+  return segments.length >= 2 && segments.every((seg) => /^(?:[A-Za-z][a-z]{0,24}|[A-Z]{1,12}|\d{1,4})$/.test(seg));
+}
+function isReference(value) {
+  return /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value) || /^\$\{\{?[^{}]*\}?\}$/.test(value) || /^\{\{[^{}]*\}\}$/.test(value) || /^%[A-Za-z_][A-Za-z0-9_]*%$/.test(value) || /^<[^<>]+>$/.test(value);
+}
+function hasInterpolation(value) {
+  return /\$\{|\{\{|#\{/.test(value);
+}
+function isUrlWithoutCredentials(value) {
+  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/.test(value) && !/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s]*@/.test(value);
+}
+function isWordlike(segment) {
+  if (!/^[A-Za-z0-9_$.@~-]+$/.test(segment))
+    return false;
+  const body = segment.replace(/(?<![0-9])[0-9]+$/, "");
+  if (body.length === 0)
+    return true;
+  let letters = 0;
+  let caseFlips = 0;
+  let digitEdges = 0;
+  let prev = "";
+  for (const ch of body) {
+    const isLetter = /[A-Za-z]/.test(ch);
+    const isDigit = /[0-9]/.test(ch);
+    if (isLetter)
+      letters++;
+    if (/[a-z]/.test(prev) && /[A-Z]/.test(ch))
+      caseFlips++;
+    if (/[0-9]/.test(prev) && isLetter || /[A-Za-z]/.test(prev) && isDigit)
+      digitEdges++;
+    prev = ch;
+  }
+  return caseFlips <= letters * 0.2 && digitEdges <= 2 && digitEdges < body.length * 0.15;
+}
+function looksLikePath(value) {
+  const path = (value.startsWith("file:") ? value.slice(5) : value).replace(/^[A-Za-z]:(?=[/\\])/, "");
+  if (path.length === 0 || /\s/.test(path))
+    return false;
+  const anchored = /^(?:\.{1,2}[/\\]|[/\\~]|@\/)/.test(path);
+  const hasExtension = /\.[a-z][a-z0-9]{0,7}$/.test(path);
+  if (!anchored && !hasExtension)
+    return false;
+  return path.split(/[/\\]+/).filter((segment) => segment.length > 0).every(isWordlike);
+}
+function isProse(value) {
+  const words = value.trim().split(/\s+/);
+  return words.length >= 2 && words.every((word) => PROSE_WORD_RE.test(word));
+}
+function stripUnaryPrefix(value) {
+  return value.replace(/^(?:!+|\.{3}|[-+~])/, "");
+}
+function isCodeExpression(value) {
+  const v = stripUnaryPrefix(value);
+  return /^[A-Za-z_$][\w$-]*(?:\??\.[A-Za-z_$#][\w$]*)*!?[([{<]/.test(v) || // getToken(, env[, Field<, linear-gradient(, $(
+  /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$#][\w$]*)+!?$/.test(v) || // process.env.API_KEY
+  /^[([{]/.test(v);
+}
+function shouldMaskValue(value, span) {
+  const trimmed = value.trim();
+  if (trimmed.length < MIN_ASSIGNED_SECRET_LENGTH)
+    return false;
+  if (trimmed.includes(MASK))
+    return false;
+  if (KNOWN_NON_SECRET_VALUES.has(trimmed.toLowerCase()))
+    return false;
+  if (isReference(trimmed) || hasInterpolation(trimmed))
+    return false;
+  if (isUrlWithoutCredentials(trimmed) || looksLikePath(trimmed))
+    return false;
+  if (span.quoted)
+    return !isProse(trimmed);
+  if (isCodeExpression(trimmed))
+    return false;
+  if (span.configLike)
+    return true;
+  const bare = stripUnaryPrefix(trimmed);
+  return !IDENTIFIER_RE.test(bare) || !isWordlike(bare);
+}
+function readQuotedValue(text, at) {
+  const first = text[at];
+  let delimiter;
+  if (first === "\\" && QUOTES.has(text[at + 1] ?? "")) {
+    delimiter = text.slice(at, at + 2);
+  } else if (first !== void 0 && QUOTES.has(first)) {
+    delimiter = first;
+  } else {
+    return null;
+  }
+  const start = at + delimiter.length;
+  let i = start;
+  while (i < text.length) {
+    if (text.startsWith(delimiter, i)) {
+      return { start, end: i, resume: i + delimiter.length, quoted: true, configLike: false };
+    }
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r")
+      break;
+    if (ch === "\\" && delimiter.length === 1) {
+      const next = text[i + 1];
+      if (next === void 0 || next === "\n" || next === "\r")
+        break;
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return { start, end: i, resume: i, quoted: true, configLike: false };
+}
+function readUnquotedValue(text, at, context) {
+  if (context === "config-line") {
+    const whole = stickyMatch(NON_SPACE_RUN_RE, text, at);
+    const endsLine = whole.length > 0 && !",;".includes(whole[whole.length - 1] ?? "") && stickyTest(LINE_TAIL_BLANK_OR_COMMENT_RE, text, at + whole.length);
+    if (endsLine) {
+      return { start: at, end: at + whole.length, resume: at + whole.length, quoted: false, configLike: true };
+    }
+  }
+  const run = stickyMatch(UNQUOTED_VALUE_RUN_RE, text, at);
+  if (run.length === 0)
+    return null;
+  return { start: at, end: at + run.length, resume: at + run.length, quoted: false, configLike: context === "config" };
+}
+function stickyMatch(re, text, at) {
+  re.lastIndex = at;
+  return re.exec(text)?.[0] ?? "";
+}
+function stickyTest(re, text, at) {
+  re.lastIndex = at;
+  return re.test(text);
+}
+function keyQuoteCandidates(text, keyAt, minStart) {
+  const out = [];
+  const followsWord = (start) => start > 0 && WORD_CHAR_RE.test(text[start - 1] ?? "");
+  const prev = text[keyAt - 1] ?? "";
+  if (keyAt - 2 >= minStart && text[keyAt - 2] === "\\" && QUOTES.has(prev) && !followsWord(keyAt - 2)) {
+    out.push("\\" + prev);
+  }
+  if (keyAt - 1 >= minStart && (QUOTES.has(prev) || prev === "\\") && !followsWord(keyAt - 1)) {
+    out.push(prev);
+  }
+  out.push("");
+  return out;
+}
+function matchKeySeparator(text, keyAt, keyEnd, minStart) {
+  for (const quote of keyQuoteCandidates(text, keyAt, minStart)) {
+    if (!text.startsWith(quote, keyEnd))
+      continue;
+    KEY_SEPARATOR_RE.lastIndex = keyEnd + quote.length;
+    if (KEY_SEPARATOR_RE.test(text))
+      return { matchStart: keyAt - quote.length, valueAt: KEY_SEPARATOR_RE.lastIndex };
+  }
+  return null;
+}
+function valueContextFor(key, text, lineStart, matchStart) {
+  if (key.includes("."))
+    return "code";
+  const prev = matchStart > lineStart ? text[matchStart - 1] ?? "" : "";
+  if (prev !== "" && "-?&;".includes(prev) || key.includes("-"))
+    return "config";
+  if (matchStart - lineStart > MAX_CONFIG_LINE_PREFIX)
+    return "code";
+  return CONFIG_LINE_PREFIX_RE.test(text.slice(lineStart, matchStart)) ? "config-line" : "code";
+}
+function redactSensitiveAssignments(text) {
+  let out = "";
+  let cursor = 0;
+  let lineStart = 0;
+  let scanned = 0;
+  let searchFrom = 0;
+  for (; ; ) {
+    KEY_RUN_RE.lastIndex = searchFrom;
+    const m = KEY_RUN_RE.exec(text);
+    if (m === null)
+      break;
+    const key = m[0];
+    const keyEnd = m.index + key.length;
+    const sep3 = matchKeySeparator(text, m.index, keyEnd, searchFrom);
+    searchFrom = keyEnd;
+    if (sep3 === null)
+      continue;
+    searchFrom = sep3.valueAt;
+    if (!isSensitiveKey(key))
+      continue;
+    for (; scanned < sep3.matchStart; scanned++) {
+      if (text.charCodeAt(scanned) === 10)
+        lineStart = scanned + 1;
+    }
+    const span = readQuotedValue(text, sep3.valueAt) ?? readUnquotedValue(text, sep3.valueAt, valueContextFor(key, text, lineStart, sep3.matchStart));
+    if (span === null)
+      continue;
+    const value = text.slice(span.start, span.end);
+    if (!shouldMaskValue(value, span))
+      continue;
+    if (isLoneWeakKey(key) && isDelimitedWordSequence(value.trim()))
+      continue;
+    out += text.slice(cursor, span.start) + maskSecret(value);
+    cursor = span.end;
+    searchFrom = span.resume;
+  }
+  return out + text.slice(cursor);
+}
+function redactSensitiveCliFlags(text) {
+  const re = new RegExp(CLI_FLAG_SOURCE, "g");
+  let out = "";
+  let cursor = 0;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    const flag = (m.groups?.["flag"] ?? "").replace(/^-+/, "");
+    if (!isSensitiveKey(flag))
+      continue;
+    const valueAt = re.lastIndex;
+    const span = readQuotedValue(text, valueAt) ?? readUnquotedValue(text, valueAt, "config");
+    if (span === null)
+      continue;
+    const value = text.slice(span.start, span.end);
+    if (!shouldMaskValue(value, span))
+      continue;
+    out += text.slice(cursor, span.start) + maskSecret(value);
+    cursor = span.end;
+    re.lastIndex = span.resume;
+  }
+  return out + text.slice(cursor);
+}
+function isHumanReadableToken(token) {
+  const segments = token.split(/[/\\]+/).filter((segment) => segment.length > 0);
+  return segments.length > 0 && segments.every(isWordlike);
+}
+function redactHighEntropyTokens(text) {
+  return text.replace(CANDIDATE_TOKEN_RE, (token) => shannonEntropy(token) >= MIN_ENTROPY_BITS && !isHumanReadableToken(token) ? maskSecret(token) : token);
+}
+var REDACTION_MASK, MASK, WITHHELD, MASK_KEEP_CHARS, MASK_FULL_MAX_LENGTH, MIN_ASSIGNED_SECRET_LENGTH, MIN_ENTROPY_TOKEN_LENGTH, MIN_ENTROPY_BITS, PEM_PRIVATE_KEY_RE, PROVIDER_TOKEN_PATTERNS, JWT_PATTERNS, URL_CREDENTIAL_PATTERNS, AUTH_SCHEME_RE, STRONG_KEY_MARKERS, WEAK_KEY_WORDS, NON_SECRET_WORDS, METADATA_SUFFIXES, BENIGN_KEY_QUALIFIERS, KNOWN_NON_SECRET_VALUES, MAX_KEY_LENGTH, PROSE_WORD_RE, IDENTIFIER_RE, QUOTES, NON_SPACE_RUN_RE, LINE_TAIL_BLANK_OR_COMMENT_RE, UNQUOTED_VALUE_RUN_RE, KEY_RUN_RE, KEY_SEPARATOR_RE, WORD_CHAR_RE, CONFIG_LINE_PREFIX_RE, MAX_CONFIG_LINE_PREFIX, CLI_FLAG_SOURCE, CANDIDATE_TOKEN_RE;
+var init_redactor = __esm({
+  "packages/core/dist/redactor.js"() {
+    "use strict";
+    REDACTION_MASK = "****";
+    MASK = REDACTION_MASK;
+    WITHHELD = "[snippet withheld: redaction failed]";
+    MASK_KEEP_CHARS = 4;
+    MASK_FULL_MAX_LENGTH = 10;
+    MIN_ASSIGNED_SECRET_LENGTH = 8;
+    MIN_ENTROPY_TOKEN_LENGTH = 24;
+    MIN_ENTROPY_BITS = 4.2;
+    PEM_PRIVATE_KEY_RE = /(?<begin>-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----)(?<body>[\s\S]*?)(?<end>-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g;
+    PROVIDER_TOKEN_PATTERNS = [
+      // Anthropic and OpenAI (project, service-account, admin), then legacy `sk-…`.
+      /(?<![A-Za-z0-9])(?<secret>sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,})/g,
+      /(?<![A-Za-z0-9])(?<secret>sk-[A-Za-z0-9_-]{20,})/g,
+      // Stripe secret and restricted keys, webhook signing secrets.
+      /(?<![A-Za-z0-9])(?<secret>(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{8,})/g,
+      /(?<![A-Za-z0-9])(?<secret>whsec_[A-Za-z0-9_]{16,})/g,
+      // GitHub (personal, OAuth, user-to-server, server-to-server, refresh, fine-grained).
+      /(?<![A-Za-z0-9])(?<secret>gh[pousr]_[A-Za-z0-9_]{16,})/g,
+      /(?<![A-Za-z0-9])(?<secret>github_pat_[A-Za-z0-9_]{16,})/g,
+      // GitLab personal access tokens.
+      /(?<![A-Za-z0-9])(?<secret>glpat-[A-Za-z0-9_-]{16,})/g,
+      // AWS access key IDs (long-lived AKIA, temporary ASIA).
+      /(?<![A-Za-z0-9])(?<secret>(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])/g,
+      // Slack bot/user/app/refresh tokens and app-level tokens.
+      /(?<![A-Za-z0-9])(?<secret>xox[baprs]-[A-Za-z0-9-]{8,})/g,
+      /(?<![A-Za-z0-9])(?<secret>xapp-[A-Za-z0-9-]{8,})/g,
+      // Google API keys.
+      /(?<![A-Za-z0-9])(?<secret>AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/g,
+      // npm, Hugging Face, Supabase secret keys, Linear, Notion.
+      /(?<![A-Za-z0-9])(?<secret>npm_[A-Za-z0-9]{36})(?![A-Za-z0-9])/g,
+      /(?<![A-Za-z0-9])(?<secret>hf_[A-Za-z0-9]{30,})/g,
+      /(?<![A-Za-z0-9])(?<secret>sb_secret_[A-Za-z0-9_-]{16,})/g,
+      /(?<![A-Za-z0-9])(?<secret>lin_api_[A-Za-z0-9]{32,})/g,
+      /(?<![A-Za-z0-9])(?<secret>ntn_[A-Za-z0-9]{32,})/g,
+      // SendGrid.
+      /(?<![A-Za-z0-9])(?<secret>SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})/g,
+      // Telegram bot tokens.
+      /(?<![A-Za-z0-9])(?<secret>[0-9]{8,10}:[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])/g,
+      // Webhook URLs whose path is the credential: keep the host, mask the path.
+      /(?<head>https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/)(?<secret>[A-Za-z0-9\/_-]{16,})/g,
+      /(?<head>https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/)(?<secret>[0-9]+\/[A-Za-z0-9_-]{16,})/g
+    ];
+    JWT_PATTERNS = [
+      /(?<![A-Za-z0-9_-])(?<secret>eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)/g
+    ];
+    URL_CREDENTIAL_PATTERNS = [
+      // scheme://user:password@host: mask only the password.
+      /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/[^\s:@/?#"'`<>]*:)(?<secret>[^\s@/?#"'`<>]+)(?=@)/g,
+      // scheme://<token>@host: a long token used as the username (Git remotes, DSNs).
+      /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/)(?<secret>[A-Za-z0-9._~-]{20,})(?=@)/g
+    ];
+    AUTH_SCHEME_RE = /(?<head>\b(?:[Bb]earer|[Bb]asic|Token|Bot)[ \t]+)(?<secret>[A-Za-z0-9._~+/-]{8,}=*)/g;
+    STRONG_KEY_MARKERS = [
+      "SECRET",
+      "TOKEN",
+      "PASSWORD",
+      "PASSWD",
+      "PASSPHRASE",
+      "CREDENTIAL",
+      "APIKEY",
+      "PRIVATEKEY",
+      "ACCESSKEY",
+      "SIGNINGKEY",
+      "ENCRYPTIONKEY",
+      "MASTERKEY",
+      "AUTHKEY",
+      "DATABASEURL",
+      "CONNECTIONSTRING",
+      "AUTHORIZATION"
+    ];
+    WEAK_KEY_WORDS = /* @__PURE__ */ new Set(["KEY", "KEYS", "PASS", "PWD", "AUTH"]);
+    NON_SECRET_WORDS = /* @__PURE__ */ new Set([
+      "TOKENIZER",
+      "TOKENIZERS",
+      "TOKENIZE",
+      "TOKENIZED",
+      "TOKENIZATION",
+      "SECRETARY",
+      "SECRETARIES"
+    ]);
+    METADATA_SUFFIXES = /* @__PURE__ */ new Set([
+      "LENGTH",
+      "LEN",
+      "MIN",
+      "MAX",
+      "MINIMUM",
+      "MAXIMUM",
+      "COUNT",
+      "SIZE",
+      "LIMIT",
+      "TTL",
+      "EXPIRY",
+      "EXPIRES",
+      "EXPIRATION",
+      "AGE",
+      "DURATION",
+      "TIMEOUT",
+      "INTERVAL",
+      "AT",
+      "TIMESTAMP",
+      "SECONDS",
+      "MINUTES",
+      "HOURS",
+      "DAYS",
+      "MS",
+      "ROUNDS",
+      "PORT",
+      "HOST",
+      "NAME",
+      "NAMES",
+      "TYPE",
+      "HEADER",
+      "FIELD",
+      "PARAM",
+      "PATH",
+      "FILE",
+      "FILENAME",
+      "DIR",
+      "ENV",
+      "VAR",
+      "STORAGE",
+      "COOKIE",
+      "ENABLED",
+      "DISABLED",
+      "REQUIRED",
+      "PREFIX",
+      "ALGORITHM",
+      "ALG",
+      "FORMAT",
+      "VERSION",
+      "LABEL",
+      "PLACEHOLDER",
+      "HINT",
+      "REGEX",
+      "PATTERN",
+      "ENDPOINT",
+      "MODE",
+      "POLICY",
+      "STRATEGY",
+      "PROVIDER",
+      "LOCATION"
+    ]);
+    BENIGN_KEY_QUALIFIERS = /* @__PURE__ */ new Set([
+      "PRIMARY",
+      "FOREIGN",
+      "COMPOSITE",
+      "SORT",
+      "PARTITION",
+      "RANGE",
+      "HASH",
+      "CACHE",
+      "STORAGE",
+      "QUERY",
+      "SEARCH",
+      "I18N",
+      "TRANSLATION",
+      "LOCALE",
+      "HOT",
+      "SHORTCUT",
+      "ROW",
+      "LIST",
+      "ITEM",
+      "MAP",
+      "LOOKUP",
+      "INDEX",
+      "UNIQUE",
+      "ROUTE",
+      "REACT",
+      "IDEMPOTENCY",
+      "DEDUPE",
+      "DEDUP",
+      "OBJECT",
+      "FIELD",
+      "GROUP",
+      "PUBLIC",
+      "PUBLISHABLE"
+    ]);
+    KNOWN_NON_SECRET_VALUES = /* @__PURE__ */ new Set([
+      "same-origin",
+      "include",
+      "omit",
+      "required",
+      "optional",
+      "enabled",
+      "disabled",
+      "anonymous",
+      "use-credentials",
+      "undefined",
+      "null"
+    ]);
+    MAX_KEY_LENGTH = 200;
+    PROSE_WORD_RE = /^[(["'“‘]?(?:[A-Za-z]+(?:['’-]+[A-Za-z]+)*-*|\d{1,3})[)\]"'”’.,!?:;]*$/;
+    IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
+    QUOTES = /* @__PURE__ */ new Set(['"', "'", "`"]);
+    NON_SPACE_RUN_RE = /\S+/y;
+    LINE_TAIL_BLANK_OR_COMMENT_RE = /[ \t]*(?:(?:#|\/\/).*)?(?:[\n\r]|$)/y;
+    UNQUOTED_VALUE_RUN_RE = /[^\s"'`,;)\]}&]+/y;
+    KEY_RUN_RE = /(?<![\w$])[A-Za-z_$][\w$.-]*/g;
+    KEY_SEPARATOR_RE = new RegExp(String.raw`\]?(?:[ \t]*:[ \t]*[A-Za-z_$][\w$.]*(?:<[^<>\n]{0,80}>)?(?:\[\])*` + String.raw`(?:[ \t]*\|[ \t]*[A-Za-z_$][\w$.]*(?:\[\])*)*(?=[ \t]*=(?![=>])))?` + String.raw`[ \t]*(?::=|=>|={1,3}|:)(?![=:])[ \t]*`, "y");
+    WORD_CHAR_RE = /[\w$]/;
+    CONFIG_LINE_PREFIX_RE = /^[ \t]*(?:(?:export|set|ENV|ARG)[ \t]+|-[ \t]+)?$/;
+    MAX_CONFIG_LINE_PREFIX = 256;
+    CLI_FLAG_SOURCE = String.raw`(?<![\w-])(?<flag>--?[A-Za-z][\w-]*)(?:[ \t]+|["'\x60][ \t]*,[ \t]*)(?=\\?["'\x60]|[^\s-])`;
+    CANDIDATE_TOKEN_RE = new RegExp(String.raw`(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{${MIN_ENTROPY_TOKEN_LENGTH},}={0,2}(?![A-Za-z0-9+/_=-])`, "g");
+  }
+});
+
 // node_modules/ignore/index.js
 var require_ignore = __commonJS({
   "node_modules/ignore/index.js"(exports, module) {
@@ -15624,17 +16287,17 @@ var require_ignore = __commonJS({
         }
         const isStr = isString(pattern);
         const raw = isStr ? pattern : pattern.pattern;
-        const rule = checkPattern(raw) && createRule(
+        const rule2 = checkPattern(raw) && createRule(
           raw,
           isStr ? UNDEFINED : pattern.mark,
           this._ignoreCase,
           !this._split,
           this._stripBOM && !index
         );
-        if (rule) {
+        if (rule2) {
           this._added = true;
-          this._rules.push(rule);
-          if (matchesBasename(rule.body)) {
+          this._rules.push(rule2);
+          if (matchesBasename(rule2.body)) {
             this._basenameCount++;
           }
         }
@@ -15663,11 +16326,11 @@ var require_ignore = __commonJS({
         let unignored = false;
         let matchedRule;
         for (let index = rules.length - 1; index >= 0; index--) {
-          const rule = rules[index];
-          if (rule.checkRegex.test(path)) {
-            ignored = !rule.negative;
-            unignored = rule.negative;
-            matchedRule = rule.negative ? UNDEFINED : rule;
+          const rule2 = rules[index];
+          if (rule2.checkRegex.test(path)) {
+            ignored = !rule2.negative;
+            unignored = rule2.negative;
+            matchedRule = rule2.negative ? UNDEFINED : rule2;
             break;
           }
         }
@@ -15688,19 +16351,19 @@ var require_ignore = __commonJS({
         const rules = this._rules;
         const { length } = rules;
         const shortcut = this._basenameCount * 2 >= length;
-        const basename2 = shortcut ? basenameOf2(path) : path;
+        const basename3 = shortcut ? basenameOf2(path) : path;
         for (let index = length - 1; index >= 0; index--) {
-          const rule = rules[index];
-          if (rule[mode].test(
-            shortcut && rule._basenameOnly ? basename2 : path
+          const rule2 = rules[index];
+          if (rule2[mode].test(
+            shortcut && rule2._basenameOnly ? basename3 : path
           )) {
-            const { negative } = rule;
+            const { negative } = rule2;
             const ret = {
               ignored: !negative,
               unignored: negative
             };
             if (!negative) {
-              ret.rule = rule;
+              ret.rule = rule2;
             }
             return ret;
           }
@@ -15846,6 +16509,521 @@ var require_ignore = __commonJS({
     factory.default = factory;
     module.exports.isPathValid = isPathValid;
     define(module.exports, /* @__PURE__ */ Symbol.for("setupWindows"), setupWindows);
+  }
+});
+
+// node_modules/fdir/dist/index.mjs
+import { createRequire } from "module";
+import { basename, dirname, normalize, relative, resolve, sep } from "path";
+import * as nativeFs from "fs";
+function cleanPath(path) {
+  let normalized = normalize(path);
+  if (normalized.length > 1 && normalized[normalized.length - 1] === sep) normalized = normalized.substring(0, normalized.length - 1);
+  return normalized;
+}
+function convertSlashes(path, separator) {
+  return path.replace(SLASHES_REGEX, separator);
+}
+function isRootDirectory(path) {
+  return path === "/" || WINDOWS_ROOT_DIR_REGEX.test(path);
+}
+function normalizePath(path, options) {
+  const { resolvePaths, normalizePath: normalizePath$1, pathSeparator } = options;
+  const pathNeedsCleaning = process.platform === "win32" && path.includes("/") || path.startsWith(".");
+  if (resolvePaths) path = resolve(path);
+  if (normalizePath$1 || pathNeedsCleaning) path = cleanPath(path);
+  if (path === ".") return "";
+  const needsSeperator = path[path.length - 1] !== pathSeparator;
+  return convertSlashes(needsSeperator ? path + pathSeparator : path, pathSeparator);
+}
+function joinPathWithBasePath(filename, directoryPath) {
+  return directoryPath + filename;
+}
+function joinPathWithRelativePath(root, options) {
+  return function(filename, directoryPath) {
+    const sameRoot = directoryPath.startsWith(root);
+    if (sameRoot) return directoryPath.slice(root.length) + filename;
+    else return convertSlashes(relative(root, directoryPath), options.pathSeparator) + options.pathSeparator + filename;
+  };
+}
+function joinPath(filename) {
+  return filename;
+}
+function joinDirectoryPath(filename, directoryPath, separator) {
+  return directoryPath + filename + separator;
+}
+function build$7(root, options) {
+  const { relativePaths, includeBasePath } = options;
+  return relativePaths && root ? joinPathWithRelativePath(root, options) : includeBasePath ? joinPathWithBasePath : joinPath;
+}
+function pushDirectoryWithRelativePath(root) {
+  return function(directoryPath, paths) {
+    paths.push(directoryPath.substring(root.length) || ".");
+  };
+}
+function pushDirectoryFilterWithRelativePath(root) {
+  return function(directoryPath, paths, filters) {
+    const relativePath = directoryPath.substring(root.length) || ".";
+    if (filters.every((filter) => filter(relativePath, true))) paths.push(relativePath);
+  };
+}
+function build$6(root, options) {
+  const { includeDirs, filters, relativePaths } = options;
+  if (!includeDirs) return empty$2;
+  if (relativePaths) return filters && filters.length ? pushDirectoryFilterWithRelativePath(root) : pushDirectoryWithRelativePath(root);
+  return filters && filters.length ? pushDirectoryFilter : pushDirectory;
+}
+function build$5(options) {
+  const { excludeFiles, filters, onlyCounts } = options;
+  if (excludeFiles) return empty$1;
+  if (filters && filters.length) return onlyCounts ? pushFileFilterAndCount : pushFileFilter;
+  else if (onlyCounts) return pushFileCount;
+  else return pushFile;
+}
+function build$4(options) {
+  return options.group ? getArrayGroup : getArray;
+}
+function build$3(options) {
+  return options.group ? groupFiles : empty;
+}
+function build$2(options, isSynchronous) {
+  if (!options.resolveSymlinks || options.excludeSymlinks) return null;
+  return isSynchronous ? resolveSymlinks : resolveSymlinksAsync;
+}
+function isRecursive(path, resolved, state) {
+  if (state.options.useRealPaths) return isRecursiveUsingRealPaths(resolved, state);
+  let parent = dirname(path);
+  let depth = 1;
+  while (parent !== state.root && depth < 2) {
+    const resolvedPath = state.symlinks.get(parent);
+    const isSameRoot = !!resolvedPath && (resolvedPath === resolved || resolvedPath.startsWith(resolved) || resolved.startsWith(resolvedPath));
+    if (isSameRoot) depth++;
+    else parent = dirname(parent);
+  }
+  state.symlinks.set(path, resolved);
+  return depth > 1;
+}
+function isRecursiveUsingRealPaths(resolved, state) {
+  return state.visited.includes(resolved + state.options.pathSeparator);
+}
+function report(error, callback$1, output, suppressErrors) {
+  if (error && !suppressErrors) callback$1(error, output);
+  else callback$1(null, output);
+}
+function build$1(options, isSynchronous) {
+  const { onlyCounts, group, maxFiles } = options;
+  if (onlyCounts) return isSynchronous ? onlyCountsSync : onlyCountsAsync;
+  else if (group) return isSynchronous ? groupsSync : groupsAsync;
+  else if (maxFiles) return isSynchronous ? limitFilesSync : limitFilesAsync;
+  else return isSynchronous ? defaultSync : defaultAsync;
+}
+function build(isSynchronous) {
+  return isSynchronous ? walkSync : walkAsync;
+}
+function promise(root, options) {
+  return new Promise((resolve$1, reject) => {
+    callback(root, options, (err, output) => {
+      if (err) return reject(err);
+      resolve$1(output);
+    });
+  });
+}
+function callback(root, options, callback$1) {
+  let walker = new Walker(root, options, callback$1);
+  walker.start();
+}
+function sync(root, options) {
+  const walker = new Walker(root, options);
+  return walker.start();
+}
+var __require, SLASHES_REGEX, WINDOWS_ROOT_DIR_REGEX, pushDirectory, pushDirectoryFilter, empty$2, pushFileFilterAndCount, pushFileFilter, pushFileCount, pushFile, empty$1, getArray, getArrayGroup, groupFiles, empty, resolveSymlinksAsync, resolveSymlinks, onlyCountsSync, groupsSync, defaultSync, limitFilesSync, onlyCountsAsync, defaultAsync, limitFilesAsync, groupsAsync, readdirOpts, walkAsync, walkSync, Queue, Counter, Aborter, Walker, APIBuilder, pm, Builder;
+var init_dist = __esm({
+  "node_modules/fdir/dist/index.mjs"() {
+    "use strict";
+    __require = /* @__PURE__ */ createRequire(import.meta.url);
+    SLASHES_REGEX = /[\\/]/g;
+    WINDOWS_ROOT_DIR_REGEX = /^[a-z]:[\\/]$/i;
+    pushDirectory = (directoryPath, paths) => {
+      paths.push(directoryPath || ".");
+    };
+    pushDirectoryFilter = (directoryPath, paths, filters) => {
+      const path = directoryPath || ".";
+      if (filters.every((filter) => filter(path, true))) paths.push(path);
+    };
+    empty$2 = () => {
+    };
+    pushFileFilterAndCount = (filename, _paths, counts, filters) => {
+      if (filters.every((filter) => filter(filename, false))) counts.files++;
+    };
+    pushFileFilter = (filename, paths, _counts, filters) => {
+      if (filters.every((filter) => filter(filename, false))) paths.push(filename);
+    };
+    pushFileCount = (_filename, _paths, counts, _filters) => {
+      counts.files++;
+    };
+    pushFile = (filename, paths) => {
+      paths.push(filename);
+    };
+    empty$1 = () => {
+    };
+    getArray = (paths) => {
+      return paths;
+    };
+    getArrayGroup = () => {
+      return [""].slice(0, 0);
+    };
+    groupFiles = (groups, directory, files) => {
+      groups.push({
+        directory,
+        files,
+        dir: directory
+      });
+    };
+    empty = () => {
+    };
+    resolveSymlinksAsync = function(path, state, callback$1) {
+      const { queue, fs, options: { suppressErrors } } = state;
+      queue.enqueue();
+      fs.realpath(path, (error, resolvedPath) => {
+        if (error) return queue.dequeue(suppressErrors ? null : error, state);
+        fs.stat(resolvedPath, (error$1, stat4) => {
+          if (error$1) return queue.dequeue(suppressErrors ? null : error$1, state);
+          if (stat4.isDirectory() && isRecursive(path, resolvedPath, state)) return queue.dequeue(null, state);
+          callback$1(stat4, resolvedPath);
+          queue.dequeue(null, state);
+        });
+      });
+    };
+    resolveSymlinks = function(path, state, callback$1) {
+      const { queue, fs, options: { suppressErrors } } = state;
+      queue.enqueue();
+      try {
+        const resolvedPath = fs.realpathSync(path);
+        const stat4 = fs.statSync(resolvedPath);
+        if (stat4.isDirectory() && isRecursive(path, resolvedPath, state)) return;
+        callback$1(stat4, resolvedPath);
+      } catch (e) {
+        if (!suppressErrors) throw e;
+      }
+    };
+    onlyCountsSync = (state) => {
+      return state.counts;
+    };
+    groupsSync = (state) => {
+      return state.groups;
+    };
+    defaultSync = (state) => {
+      return state.paths;
+    };
+    limitFilesSync = (state) => {
+      return state.paths.slice(0, state.options.maxFiles);
+    };
+    onlyCountsAsync = (state, error, callback$1) => {
+      report(error, callback$1, state.counts, state.options.suppressErrors);
+      return null;
+    };
+    defaultAsync = (state, error, callback$1) => {
+      report(error, callback$1, state.paths, state.options.suppressErrors);
+      return null;
+    };
+    limitFilesAsync = (state, error, callback$1) => {
+      report(error, callback$1, state.paths.slice(0, state.options.maxFiles), state.options.suppressErrors);
+      return null;
+    };
+    groupsAsync = (state, error, callback$1) => {
+      report(error, callback$1, state.groups, state.options.suppressErrors);
+      return null;
+    };
+    readdirOpts = { withFileTypes: true };
+    walkAsync = (state, crawlPath, directoryPath, currentDepth, callback$1) => {
+      state.queue.enqueue();
+      if (currentDepth < 0) return state.queue.dequeue(null, state);
+      const { fs } = state;
+      state.visited.push(crawlPath);
+      state.counts.directories++;
+      fs.readdir(crawlPath || ".", readdirOpts, (error, entries = []) => {
+        callback$1(entries, directoryPath, currentDepth);
+        state.queue.dequeue(state.options.suppressErrors ? null : error, state);
+      });
+    };
+    walkSync = (state, crawlPath, directoryPath, currentDepth, callback$1) => {
+      const { fs } = state;
+      if (currentDepth < 0) return;
+      state.visited.push(crawlPath);
+      state.counts.directories++;
+      let entries = [];
+      try {
+        entries = fs.readdirSync(crawlPath || ".", readdirOpts);
+      } catch (e) {
+        if (!state.options.suppressErrors) throw e;
+      }
+      callback$1(entries, directoryPath, currentDepth);
+    };
+    Queue = class {
+      count = 0;
+      constructor(onQueueEmpty) {
+        this.onQueueEmpty = onQueueEmpty;
+      }
+      enqueue() {
+        this.count++;
+        return this.count;
+      }
+      dequeue(error, output) {
+        if (this.onQueueEmpty && (--this.count <= 0 || error)) {
+          this.onQueueEmpty(error, output);
+          if (error) {
+            output.controller.abort();
+            this.onQueueEmpty = void 0;
+          }
+        }
+      }
+    };
+    Counter = class {
+      _files = 0;
+      _directories = 0;
+      set files(num) {
+        this._files = num;
+      }
+      get files() {
+        return this._files;
+      }
+      set directories(num) {
+        this._directories = num;
+      }
+      get directories() {
+        return this._directories;
+      }
+      /**
+      * @deprecated use `directories` instead
+      */
+      /* c8 ignore next 3 */
+      get dirs() {
+        return this._directories;
+      }
+    };
+    Aborter = class {
+      aborted = false;
+      abort() {
+        this.aborted = true;
+      }
+    };
+    Walker = class {
+      root;
+      isSynchronous;
+      state;
+      joinPath;
+      pushDirectory;
+      pushFile;
+      getArray;
+      groupFiles;
+      resolveSymlink;
+      walkDirectory;
+      callbackInvoker;
+      constructor(root, options, callback$1) {
+        this.isSynchronous = !callback$1;
+        this.callbackInvoker = build$1(options, this.isSynchronous);
+        this.root = normalizePath(root, options);
+        this.state = {
+          root: isRootDirectory(this.root) ? this.root : this.root.slice(0, -1),
+          paths: [""].slice(0, 0),
+          groups: [],
+          counts: new Counter(),
+          options,
+          queue: new Queue((error, state) => this.callbackInvoker(state, error, callback$1)),
+          symlinks: /* @__PURE__ */ new Map(),
+          visited: [""].slice(0, 0),
+          controller: new Aborter(),
+          fs: options.fs || nativeFs
+        };
+        this.joinPath = build$7(this.root, options);
+        this.pushDirectory = build$6(this.root, options);
+        this.pushFile = build$5(options);
+        this.getArray = build$4(options);
+        this.groupFiles = build$3(options);
+        this.resolveSymlink = build$2(options, this.isSynchronous);
+        this.walkDirectory = build(this.isSynchronous);
+      }
+      start() {
+        this.pushDirectory(this.root, this.state.paths, this.state.options.filters);
+        this.walkDirectory(this.state, this.root, this.root, this.state.options.maxDepth, this.walk);
+        return this.isSynchronous ? this.callbackInvoker(this.state, null) : null;
+      }
+      walk = (entries, directoryPath, depth) => {
+        const { paths, options: { filters, resolveSymlinks: resolveSymlinks$1, excludeSymlinks, exclude, maxFiles, signal, useRealPaths, pathSeparator }, controller } = this.state;
+        if (controller.aborted || signal && signal.aborted || maxFiles && paths.length > maxFiles) return;
+        const files = this.getArray(this.state.paths);
+        for (let i = 0; i < entries.length; ++i) {
+          const entry = entries[i];
+          if (entry.isFile() || entry.isSymbolicLink() && !resolveSymlinks$1 && !excludeSymlinks) {
+            const filename = this.joinPath(entry.name, directoryPath);
+            this.pushFile(filename, files, this.state.counts, filters);
+          } else if (entry.isDirectory()) {
+            let path = joinDirectoryPath(entry.name, directoryPath, this.state.options.pathSeparator);
+            if (exclude && exclude(entry.name, path)) continue;
+            this.pushDirectory(path, paths, filters);
+            this.walkDirectory(this.state, path, path, depth - 1, this.walk);
+          } else if (this.resolveSymlink && entry.isSymbolicLink()) {
+            let path = joinPathWithBasePath(entry.name, directoryPath);
+            this.resolveSymlink(path, this.state, (stat4, resolvedPath) => {
+              if (stat4.isDirectory()) {
+                resolvedPath = normalizePath(resolvedPath, this.state.options);
+                if (exclude && exclude(entry.name, useRealPaths ? resolvedPath : path + pathSeparator)) return;
+                this.walkDirectory(this.state, resolvedPath, useRealPaths ? resolvedPath : path + pathSeparator, depth - 1, this.walk);
+              } else {
+                resolvedPath = useRealPaths ? resolvedPath : path;
+                const filename = basename(resolvedPath);
+                const directoryPath$1 = normalizePath(dirname(resolvedPath), this.state.options);
+                resolvedPath = this.joinPath(filename, directoryPath$1);
+                this.pushFile(resolvedPath, files, this.state.counts, filters);
+              }
+            });
+          }
+        }
+        this.groupFiles(this.state.groups, directoryPath, files);
+      };
+    };
+    APIBuilder = class {
+      constructor(root, options) {
+        this.root = root;
+        this.options = options;
+      }
+      withPromise() {
+        return promise(this.root, this.options);
+      }
+      withCallback(cb) {
+        callback(this.root, this.options, cb);
+      }
+      sync() {
+        return sync(this.root, this.options);
+      }
+    };
+    pm = null;
+    try {
+      __require.resolve("picomatch");
+      pm = __require("picomatch");
+    } catch {
+    }
+    Builder = class {
+      globCache = {};
+      options = {
+        maxDepth: Infinity,
+        suppressErrors: true,
+        pathSeparator: sep,
+        filters: []
+      };
+      globFunction;
+      constructor(options) {
+        this.options = {
+          ...this.options,
+          ...options
+        };
+        this.globFunction = this.options.globFunction;
+      }
+      group() {
+        this.options.group = true;
+        return this;
+      }
+      withPathSeparator(separator) {
+        this.options.pathSeparator = separator;
+        return this;
+      }
+      withBasePath() {
+        this.options.includeBasePath = true;
+        return this;
+      }
+      withRelativePaths() {
+        this.options.relativePaths = true;
+        return this;
+      }
+      withDirs() {
+        this.options.includeDirs = true;
+        return this;
+      }
+      withMaxDepth(depth) {
+        this.options.maxDepth = depth;
+        return this;
+      }
+      withMaxFiles(limit) {
+        this.options.maxFiles = limit;
+        return this;
+      }
+      withFullPaths() {
+        this.options.resolvePaths = true;
+        this.options.includeBasePath = true;
+        return this;
+      }
+      withErrors() {
+        this.options.suppressErrors = false;
+        return this;
+      }
+      withSymlinks({ resolvePaths = true } = {}) {
+        this.options.resolveSymlinks = true;
+        this.options.useRealPaths = resolvePaths;
+        return this.withFullPaths();
+      }
+      withAbortSignal(signal) {
+        this.options.signal = signal;
+        return this;
+      }
+      normalize() {
+        this.options.normalizePath = true;
+        return this;
+      }
+      filter(predicate) {
+        this.options.filters.push(predicate);
+        return this;
+      }
+      onlyDirs() {
+        this.options.excludeFiles = true;
+        this.options.includeDirs = true;
+        return this;
+      }
+      exclude(predicate) {
+        this.options.exclude = predicate;
+        return this;
+      }
+      onlyCounts() {
+        this.options.onlyCounts = true;
+        return this;
+      }
+      crawl(root) {
+        return new APIBuilder(root || ".", this.options);
+      }
+      withGlobFunction(fn) {
+        this.globFunction = fn;
+        return this;
+      }
+      /**
+      * @deprecated Pass options using the constructor instead:
+      * ```ts
+      * new fdir(options).crawl("/path/to/root");
+      * ```
+      * This method will be removed in v7.0
+      */
+      /* c8 ignore next 4 */
+      crawlWithOptions(root, options) {
+        this.options = {
+          ...this.options,
+          ...options
+        };
+        return new APIBuilder(root || ".", this.options);
+      }
+      glob(...patterns) {
+        if (this.globFunction) return this.globWithOptions(patterns);
+        return this.globWithOptions(patterns, ...[{ dot: true }]);
+      }
+      globWithOptions(patterns, ...options) {
+        const globFn = this.globFunction || pm;
+        if (!globFn) throw new Error("Please specify a glob function to use glob matching.");
+        var isMatch = this.globCache[patterns.join("\0")];
+        if (!isMatch) {
+          isMatch = globFn(patterns, ...options);
+          this.globCache[patterns.join("\0")] = isMatch;
+        }
+        this.options.filters.push((path) => isMatch(path));
+        return this;
+      }
+    };
   }
 });
 
@@ -16068,8 +17246,8 @@ var require_utils = __commonJS({
     exports.toPosixSlashes = (str) => str.replace(REGEX_BACKSLASH, "/");
     exports.isWindows = () => {
       if (typeof navigator !== "undefined" && navigator.platform) {
-        const platform = navigator.platform.toLowerCase();
-        return platform === "win32" || platform === "windows";
+        const platform2 = navigator.platform.toLowerCase();
+        return platform2 === "win32" || platform2 === "windows";
       }
       if (typeof process !== "undefined" && process.platform) {
         return process.platform === "win32";
@@ -17625,1246 +18803,10 @@ var require_picomatch2 = __commonJS({
   }
 });
 
-// node_modules/picocolors/picocolors.js
-var require_picocolors = __commonJS({
-  "node_modules/picocolors/picocolors.js"(exports, module) {
-    "use strict";
-    var p = process || {};
-    var argv = p.argv || [];
-    var env = p.env || {};
-    var isColorSupported = !(!!env.NO_COLOR || argv.includes("--no-color")) && (!!env.FORCE_COLOR || argv.includes("--color") || p.platform === "win32" || (p.stdout || {}).isTTY && env.TERM !== "dumb" || !!env.CI);
-    var formatter = (open, close, replace = open) => (input) => {
-      let string = "" + input, index = string.indexOf(close, open.length);
-      return ~index ? open + replaceClose(string, close, replace, index) + close : open + string + close;
-    };
-    var replaceClose = (string, close, replace, index) => {
-      let result = "", cursor = 0;
-      do {
-        result += string.substring(cursor, index) + replace;
-        cursor = index + close.length;
-        index = string.indexOf(close, cursor);
-      } while (~index);
-      return result + string.substring(cursor);
-    };
-    var createColors = (enabled = isColorSupported) => {
-      let f = enabled ? formatter : () => String;
-      return {
-        isColorSupported: enabled,
-        reset: f("\x1B[0m", "\x1B[0m"),
-        bold: f("\x1B[1m", "\x1B[22m", "\x1B[22m\x1B[1m"),
-        dim: f("\x1B[2m", "\x1B[22m", "\x1B[22m\x1B[2m"),
-        italic: f("\x1B[3m", "\x1B[23m"),
-        underline: f("\x1B[4m", "\x1B[24m"),
-        inverse: f("\x1B[7m", "\x1B[27m"),
-        hidden: f("\x1B[8m", "\x1B[28m"),
-        strikethrough: f("\x1B[9m", "\x1B[29m"),
-        black: f("\x1B[30m", "\x1B[39m"),
-        red: f("\x1B[31m", "\x1B[39m"),
-        green: f("\x1B[32m", "\x1B[39m"),
-        yellow: f("\x1B[33m", "\x1B[39m"),
-        blue: f("\x1B[34m", "\x1B[39m"),
-        magenta: f("\x1B[35m", "\x1B[39m"),
-        cyan: f("\x1B[36m", "\x1B[39m"),
-        white: f("\x1B[37m", "\x1B[39m"),
-        gray: f("\x1B[90m", "\x1B[39m"),
-        bgBlack: f("\x1B[40m", "\x1B[49m"),
-        bgRed: f("\x1B[41m", "\x1B[49m"),
-        bgGreen: f("\x1B[42m", "\x1B[49m"),
-        bgYellow: f("\x1B[43m", "\x1B[49m"),
-        bgBlue: f("\x1B[44m", "\x1B[49m"),
-        bgMagenta: f("\x1B[45m", "\x1B[49m"),
-        bgCyan: f("\x1B[46m", "\x1B[49m"),
-        bgWhite: f("\x1B[47m", "\x1B[49m"),
-        blackBright: f("\x1B[90m", "\x1B[39m"),
-        redBright: f("\x1B[91m", "\x1B[39m"),
-        greenBright: f("\x1B[92m", "\x1B[39m"),
-        yellowBright: f("\x1B[93m", "\x1B[39m"),
-        blueBright: f("\x1B[94m", "\x1B[39m"),
-        magentaBright: f("\x1B[95m", "\x1B[39m"),
-        cyanBright: f("\x1B[96m", "\x1B[39m"),
-        whiteBright: f("\x1B[97m", "\x1B[39m"),
-        bgBlackBright: f("\x1B[100m", "\x1B[49m"),
-        bgRedBright: f("\x1B[101m", "\x1B[49m"),
-        bgGreenBright: f("\x1B[102m", "\x1B[49m"),
-        bgYellowBright: f("\x1B[103m", "\x1B[49m"),
-        bgBlueBright: f("\x1B[104m", "\x1B[49m"),
-        bgMagentaBright: f("\x1B[105m", "\x1B[49m"),
-        bgCyanBright: f("\x1B[106m", "\x1B[49m"),
-        bgWhiteBright: f("\x1B[107m", "\x1B[49m")
-      };
-    };
-    module.exports = createColors();
-    module.exports.createColors = createColors;
-  }
-});
-
-// action/src/run.ts
-import { appendFile, readFile as readFile3 } from "fs/promises";
-import { resolve as resolve8 } from "path";
-import { fileURLToPath as fileURLToPath2 } from "url";
-
-// packages/core/dist/version.js
-var VERSION = "0.1.0";
-
-// packages/core/dist/types.js
-var SEVERITIES = ["critical", "high", "medium", "low", "info"];
-var SEVERITY_RANK = Object.freeze({
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-  info: 0
-});
-var RULE_CATEGORIES = [
-  "secrets",
-  "auth-rls",
-  "web-security",
-  "mcp-supply-chain",
-  "prompt-injection",
-  "context-rot"
-];
-var SCAN_MODES = ["app", "mcp", "all"];
-var DEFAULT_CONFIG = Object.freeze({
-  failOn: "high",
-  ignoreRules: Object.freeze([]),
-  ignorePaths: Object.freeze([]),
-  contextRotThresholdTokens: 2500
-});
-
-// packages/core/dist/parsers/js-ast.js
-var import_parser = __toESM(require_lib(), 1);
-var JS_TS_EXTENSIONS = /* @__PURE__ */ new Set([
-  ".js",
-  ".jsx",
-  ".ts",
-  ".tsx",
-  ".mjs",
-  ".cjs",
-  ".mts",
-  ".cts"
-]);
-var JS = ["jsx", "decorators-legacy"];
-var TS = ["typescript", "decorators-legacy"];
-var TSX = ["typescript", "jsx", "decorators-legacy"];
-var DTS = [["typescript", { dts: true }], "decorators-legacy"];
-var BASE_OPTIONS = Object.freeze({
-  sourceType: "unambiguous",
-  errorRecovery: true,
-  // CommonJS modules may `return` at top level; Node wraps them in a function.
-  allowReturnOutsideFunction: true
-});
-var DECLARATION_FILE_RE = /\.d\.[cm]?ts$/;
-function baseName(filePath) {
-  const cut = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
-  return filePath.slice(cut + 1).toLowerCase();
-}
-function extensionOf(base) {
-  const dot = base.lastIndexOf(".");
-  return dot > 0 ? base.slice(dot) : "";
-}
-function isJsTsPath(filePath) {
-  return JS_TS_EXTENSIONS.has(extensionOf(baseName(filePath)));
-}
-function parseAttemptsFor(filePath) {
-  const base = baseName(filePath);
-  switch (extensionOf(base)) {
-    case ".ts":
-    case ".mts":
-    case ".cts":
-      return DECLARATION_FILE_RE.test(base) ? [DTS, TS] : [TS, TSX];
-    case ".tsx":
-      return [TSX];
-    case ".js":
-    case ".jsx":
-    case ".mjs":
-    case ".cjs":
-      return [JS, TSX];
-    default:
-      return null;
-  }
-}
-function parseWithFallback(content, attempts) {
-  for (const plugins of attempts) {
-    try {
-      return (0, import_parser.parse)(content, { ...BASE_OPTIONS, plugins: [...plugins] });
-    } catch {
-    }
-  }
-  return null;
-}
-var alwaysNull = () => null;
-function createLazyAstGetter(content, filePath) {
-  if (typeof content !== "string" || typeof filePath !== "string")
-    return alwaysNull;
-  const attempts = parseAttemptsFor(filePath);
-  if (attempts === null)
-    return alwaysNull;
-  let parsed = false;
-  let cached = null;
-  return () => {
-    if (!parsed) {
-      cached = parseWithFallback(content, attempts);
-      parsed = true;
-    }
-    return cached;
-  };
-}
-
-// packages/core/dist/redactor.js
-var REDACTION_MASK = "****";
-var MASK = REDACTION_MASK;
-var WITHHELD = "[snippet withheld: redaction failed]";
-var MASK_KEEP_CHARS = 4;
-var MASK_FULL_MAX_LENGTH = 10;
-var MIN_ASSIGNED_SECRET_LENGTH = 8;
-var MIN_ENTROPY_TOKEN_LENGTH = 24;
-var MIN_ENTROPY_BITS = 4.2;
-function maskSecret(value) {
-  const chars = Array.from(String(value));
-  if (chars.length <= MASK_FULL_MAX_LENGTH)
-    return MASK;
-  return chars.slice(0, MASK_KEEP_CHARS).join("") + MASK + chars.slice(-MASK_KEEP_CHARS).join("");
-}
-function shannonEntropy(value) {
-  const chars = Array.from(value);
-  if (chars.length === 0)
-    return 0;
-  const counts = /* @__PURE__ */ new Map();
-  for (const ch of chars)
-    counts.set(ch, (counts.get(ch) ?? 0) + 1);
-  let bits = 0;
-  for (const n of counts.values()) {
-    const p = n / chars.length;
-    bits -= p * Math.log2(p);
-  }
-  return bits;
-}
-function redactSnippet(snippet) {
-  if (typeof snippet !== "string")
-    return "";
-  if (snippet.length === 0)
-    return snippet;
-  try {
-    let text = snippet;
-    text = redactPemPrivateKeys(text);
-    text = redactPatterns(text, PROVIDER_TOKEN_PATTERNS);
-    text = redactPatterns(text, JWT_PATTERNS);
-    text = redactPatterns(text, URL_CREDENTIAL_PATTERNS);
-    text = redactAuthSchemeCredentials(text);
-    text = redactSensitiveAssignments(text);
-    text = redactSensitiveCliFlags(text);
-    text = redactHighEntropyTokens(text);
-    return text;
-  } catch {
-    return WITHHELD;
-  }
-}
-function groupsOf(args) {
-  const last = args[args.length - 1];
-  return typeof last === "object" && last !== null ? last : {};
-}
-function redactPatterns(text, patterns) {
-  let out = text;
-  for (const pattern of patterns) {
-    out = out.replace(pattern, (match, ...args) => {
-      const { head = "", secret } = groupsOf(args);
-      return secret === void 0 ? maskSecret(match) : head + maskSecret(secret);
-    });
-  }
-  return out;
-}
-var PEM_PRIVATE_KEY_RE = /(?<begin>-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----)(?<body>[\s\S]*?)(?<end>-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)/g;
-function redactPemPrivateKeys(text) {
-  return text.replace(PEM_PRIVATE_KEY_RE, (match, ...args) => {
-    const { begin = "", body = "", end = "" } = groupsOf(args);
-    return body.trim() === "" ? match : begin + body.replace(/[^\r\n]+/g, MASK) + end;
-  });
-}
-var PROVIDER_TOKEN_PATTERNS = [
-  // Anthropic and OpenAI (project, service-account, admin), then legacy `sk-…`.
-  /(?<![A-Za-z0-9])(?<secret>sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,})/g,
-  /(?<![A-Za-z0-9])(?<secret>sk-[A-Za-z0-9_-]{20,})/g,
-  // Stripe secret and restricted keys, webhook signing secrets.
-  /(?<![A-Za-z0-9])(?<secret>(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{8,})/g,
-  /(?<![A-Za-z0-9])(?<secret>whsec_[A-Za-z0-9_]{16,})/g,
-  // GitHub (personal, OAuth, user-to-server, server-to-server, refresh, fine-grained).
-  /(?<![A-Za-z0-9])(?<secret>gh[pousr]_[A-Za-z0-9_]{16,})/g,
-  /(?<![A-Za-z0-9])(?<secret>github_pat_[A-Za-z0-9_]{16,})/g,
-  // GitLab personal access tokens.
-  /(?<![A-Za-z0-9])(?<secret>glpat-[A-Za-z0-9_-]{16,})/g,
-  // AWS access key IDs (long-lived AKIA, temporary ASIA).
-  /(?<![A-Za-z0-9])(?<secret>(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9])/g,
-  // Slack bot/user/app/refresh tokens and app-level tokens.
-  /(?<![A-Za-z0-9])(?<secret>xox[baprs]-[A-Za-z0-9-]{8,})/g,
-  /(?<![A-Za-z0-9])(?<secret>xapp-[A-Za-z0-9-]{8,})/g,
-  // Google API keys.
-  /(?<![A-Za-z0-9])(?<secret>AIza[0-9A-Za-z_-]{35})(?![A-Za-z0-9_-])/g,
-  // npm, Hugging Face, Supabase secret keys, Linear, Notion.
-  /(?<![A-Za-z0-9])(?<secret>npm_[A-Za-z0-9]{36})(?![A-Za-z0-9])/g,
-  /(?<![A-Za-z0-9])(?<secret>hf_[A-Za-z0-9]{30,})/g,
-  /(?<![A-Za-z0-9])(?<secret>sb_secret_[A-Za-z0-9_-]{16,})/g,
-  /(?<![A-Za-z0-9])(?<secret>lin_api_[A-Za-z0-9]{32,})/g,
-  /(?<![A-Za-z0-9])(?<secret>ntn_[A-Za-z0-9]{32,})/g,
-  // SendGrid.
-  /(?<![A-Za-z0-9])(?<secret>SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})/g,
-  // Telegram bot tokens.
-  /(?<![A-Za-z0-9])(?<secret>[0-9]{8,10}:[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])/g,
-  // Webhook URLs whose path is the credential: keep the host, mask the path.
-  /(?<head>https:\/\/hooks\.slack\.com\/(?:services|workflows|triggers)\/)(?<secret>[A-Za-z0-9\/_-]{16,})/g,
-  /(?<head>https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/)(?<secret>[0-9]+\/[A-Za-z0-9_-]{16,})/g
-];
-var JWT_PATTERNS = [
-  /(?<![A-Za-z0-9_-])(?<secret>eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)/g
-];
-var URL_CREDENTIAL_PATTERNS = [
-  // scheme://user:password@host: mask only the password.
-  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/[^\s:@/?#"'`<>]*:)(?<secret>[^\s@/?#"'`<>]+)(?=@)/g,
-  // scheme://<token>@host: a long token used as the username (Git remotes, DSNs).
-  /(?<head>\b[A-Za-z][A-Za-z0-9+.-]{0,63}:\/\/)(?<secret>[A-Za-z0-9._~-]{20,})(?=@)/g
-];
-var AUTH_SCHEME_RE = /(?<head>\b(?:[Bb]earer|[Bb]asic|Token|Bot)[ \t]+)(?<secret>[A-Za-z0-9._~+/-]{8,}=*)/g;
-function redactAuthSchemeCredentials(text) {
-  return text.replace(AUTH_SCHEME_RE, (match, ...args) => {
-    const { head = "", secret = "" } = groupsOf(args);
-    const credentialLike = /\d/.test(secret) || secret.length >= 20;
-    return credentialLike ? head + maskSecret(secret) : match;
-  });
-}
-var STRONG_KEY_MARKERS = [
-  "SECRET",
-  "TOKEN",
-  "PASSWORD",
-  "PASSWD",
-  "PASSPHRASE",
-  "CREDENTIAL",
-  "APIKEY",
-  "PRIVATEKEY",
-  "ACCESSKEY",
-  "SIGNINGKEY",
-  "ENCRYPTIONKEY",
-  "MASTERKEY",
-  "AUTHKEY",
-  "DATABASEURL",
-  "CONNECTIONSTRING",
-  "AUTHORIZATION"
-];
-var WEAK_KEY_WORDS = /* @__PURE__ */ new Set(["KEY", "KEYS", "PASS", "PWD", "AUTH"]);
-var NON_SECRET_WORDS = /* @__PURE__ */ new Set([
-  "TOKENIZER",
-  "TOKENIZERS",
-  "TOKENIZE",
-  "TOKENIZED",
-  "TOKENIZATION",
-  "SECRETARY",
-  "SECRETARIES"
-]);
-var METADATA_SUFFIXES = /* @__PURE__ */ new Set([
-  "LENGTH",
-  "LEN",
-  "MIN",
-  "MAX",
-  "MINIMUM",
-  "MAXIMUM",
-  "COUNT",
-  "SIZE",
-  "LIMIT",
-  "TTL",
-  "EXPIRY",
-  "EXPIRES",
-  "EXPIRATION",
-  "AGE",
-  "DURATION",
-  "TIMEOUT",
-  "INTERVAL",
-  "AT",
-  "TIMESTAMP",
-  "SECONDS",
-  "MINUTES",
-  "HOURS",
-  "DAYS",
-  "MS",
-  "ROUNDS",
-  "PORT",
-  "HOST",
-  "NAME",
-  "NAMES",
-  "TYPE",
-  "HEADER",
-  "FIELD",
-  "PARAM",
-  "PATH",
-  "FILE",
-  "FILENAME",
-  "DIR",
-  "ENV",
-  "VAR",
-  "STORAGE",
-  "COOKIE",
-  "ENABLED",
-  "DISABLED",
-  "REQUIRED",
-  "PREFIX",
-  "ALGORITHM",
-  "ALG",
-  "FORMAT",
-  "VERSION",
-  "LABEL",
-  "PLACEHOLDER",
-  "HINT",
-  "REGEX",
-  "PATTERN",
-  "ENDPOINT",
-  "MODE",
-  "POLICY",
-  "STRATEGY",
-  "PROVIDER",
-  "LOCATION"
-]);
-var BENIGN_KEY_QUALIFIERS = /* @__PURE__ */ new Set([
-  "PRIMARY",
-  "FOREIGN",
-  "COMPOSITE",
-  "SORT",
-  "PARTITION",
-  "RANGE",
-  "HASH",
-  "CACHE",
-  "STORAGE",
-  "QUERY",
-  "SEARCH",
-  "I18N",
-  "TRANSLATION",
-  "LOCALE",
-  "HOT",
-  "SHORTCUT",
-  "ROW",
-  "LIST",
-  "ITEM",
-  "MAP",
-  "LOOKUP",
-  "INDEX",
-  "UNIQUE",
-  "ROUTE",
-  "REACT",
-  "IDEMPOTENCY",
-  "DEDUPE",
-  "DEDUP",
-  "OBJECT",
-  "FIELD",
-  "GROUP",
-  "PUBLIC",
-  "PUBLISHABLE"
-]);
-var KNOWN_NON_SECRET_VALUES = /* @__PURE__ */ new Set([
-  "same-origin",
-  "include",
-  "omit",
-  "required",
-  "optional",
-  "enabled",
-  "disabled",
-  "anonymous",
-  "use-credentials",
-  "undefined",
-  "null"
-]);
-function splitKeyWords(rawKey) {
-  return rawKey.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").toUpperCase().split(/[^A-Z0-9]+/).filter((word) => word.length > 0);
-}
-var MAX_KEY_LENGTH = 200;
-function isSensitiveKey(rawKey) {
-  const key = rawKey.length > MAX_KEY_LENGTH ? rawKey.slice(-MAX_KEY_LENGTH) : rawKey;
-  const words = splitKeyWords(key).filter((word) => !NON_SECRET_WORDS.has(word));
-  const last = words[words.length - 1];
-  if (last === void 0 || METADATA_SUFFIXES.has(last))
-    return false;
-  const compact = words.join("");
-  if (STRONG_KEY_MARKERS.some((marker) => compact.includes(marker)))
-    return true;
-  return words.some((word, i) => {
-    if (!WEAK_KEY_WORDS.has(word))
-      return false;
-    const qualifier = i > 0 ? words[i - 1] : void 0;
-    return qualifier === void 0 || !BENIGN_KEY_QUALIFIERS.has(qualifier);
-  });
-}
-function isLoneWeakKey(rawKey) {
-  if (rawKey.length > MAX_KEY_LENGTH)
-    return false;
-  const words = splitKeyWords(rawKey);
-  return words.length === 1 && WEAK_KEY_WORDS.has(words[0] ?? "");
-}
-function isDelimitedWordSequence(value) {
-  const segments = value.split(/[-_.:/]+/);
-  return segments.length >= 2 && segments.every((seg) => /^(?:[A-Za-z][a-z]{0,24}|[A-Z]{1,12}|\d{1,4})$/.test(seg));
-}
-function isReference(value) {
-  return /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(value) || /^\$\{\{?[^{}]*\}?\}$/.test(value) || /^\{\{[^{}]*\}\}$/.test(value) || /^%[A-Za-z_][A-Za-z0-9_]*%$/.test(value) || /^<[^<>]+>$/.test(value);
-}
-function hasInterpolation(value) {
-  return /\$\{|\{\{|#\{/.test(value);
-}
-function isUrlWithoutCredentials(value) {
-  return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/\S+$/.test(value) && !/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#\s]*@/.test(value);
-}
-function isWordlike(segment) {
-  if (!/^[A-Za-z0-9_$.@~-]+$/.test(segment))
-    return false;
-  const body = segment.replace(/(?<![0-9])[0-9]+$/, "");
-  if (body.length === 0)
-    return true;
-  let letters = 0;
-  let caseFlips = 0;
-  let digitEdges = 0;
-  let prev = "";
-  for (const ch of body) {
-    const isLetter = /[A-Za-z]/.test(ch);
-    const isDigit = /[0-9]/.test(ch);
-    if (isLetter)
-      letters++;
-    if (/[a-z]/.test(prev) && /[A-Z]/.test(ch))
-      caseFlips++;
-    if (/[0-9]/.test(prev) && isLetter || /[A-Za-z]/.test(prev) && isDigit)
-      digitEdges++;
-    prev = ch;
-  }
-  return caseFlips <= letters * 0.2 && digitEdges <= 2 && digitEdges < body.length * 0.15;
-}
-function looksLikePath(value) {
-  const path = (value.startsWith("file:") ? value.slice(5) : value).replace(/^[A-Za-z]:(?=[/\\])/, "");
-  if (path.length === 0 || /\s/.test(path))
-    return false;
-  const anchored = /^(?:\.{1,2}[/\\]|[/\\~]|@\/)/.test(path);
-  const hasExtension = /\.[a-z][a-z0-9]{0,7}$/.test(path);
-  if (!anchored && !hasExtension)
-    return false;
-  return path.split(/[/\\]+/).filter((segment) => segment.length > 0).every(isWordlike);
-}
-var PROSE_WORD_RE = /^[(["'“‘]?(?:[A-Za-z]+(?:['’-]+[A-Za-z]+)*-*|\d{1,3})[)\]"'”’.,!?:;]*$/;
-function isProse(value) {
-  const words = value.trim().split(/\s+/);
-  return words.length >= 2 && words.every((word) => PROSE_WORD_RE.test(word));
-}
-function stripUnaryPrefix(value) {
-  return value.replace(/^(?:!+|\.{3}|[-+~])/, "");
-}
-var IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
-function isCodeExpression(value) {
-  const v = stripUnaryPrefix(value);
-  return /^[A-Za-z_$][\w$-]*(?:\??\.[A-Za-z_$#][\w$]*)*!?[([{<]/.test(v) || // getToken(, env[, Field<, linear-gradient(, $(
-  /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$#][\w$]*)+!?$/.test(v) || // process.env.API_KEY
-  /^[([{]/.test(v);
-}
-function shouldMaskValue(value, span) {
-  const trimmed = value.trim();
-  if (trimmed.length < MIN_ASSIGNED_SECRET_LENGTH)
-    return false;
-  if (trimmed.includes(MASK))
-    return false;
-  if (KNOWN_NON_SECRET_VALUES.has(trimmed.toLowerCase()))
-    return false;
-  if (isReference(trimmed) || hasInterpolation(trimmed))
-    return false;
-  if (isUrlWithoutCredentials(trimmed) || looksLikePath(trimmed))
-    return false;
-  if (span.quoted)
-    return !isProse(trimmed);
-  if (isCodeExpression(trimmed))
-    return false;
-  if (span.configLike)
-    return true;
-  const bare = stripUnaryPrefix(trimmed);
-  return !IDENTIFIER_RE.test(bare) || !isWordlike(bare);
-}
-var QUOTES = /* @__PURE__ */ new Set(['"', "'", "`"]);
-function readQuotedValue(text, at) {
-  const first = text[at];
-  let delimiter;
-  if (first === "\\" && QUOTES.has(text[at + 1] ?? "")) {
-    delimiter = text.slice(at, at + 2);
-  } else if (first !== void 0 && QUOTES.has(first)) {
-    delimiter = first;
-  } else {
-    return null;
-  }
-  const start = at + delimiter.length;
-  let i = start;
-  while (i < text.length) {
-    if (text.startsWith(delimiter, i)) {
-      return { start, end: i, resume: i + delimiter.length, quoted: true, configLike: false };
-    }
-    const ch = text[i];
-    if (ch === "\n" || ch === "\r")
-      break;
-    if (ch === "\\" && delimiter.length === 1) {
-      const next = text[i + 1];
-      if (next === void 0 || next === "\n" || next === "\r")
-        break;
-      i += 2;
-      continue;
-    }
-    i += 1;
-  }
-  return { start, end: i, resume: i, quoted: true, configLike: false };
-}
-function readUnquotedValue(text, at, context) {
-  if (context === "config-line") {
-    const whole = stickyMatch(NON_SPACE_RUN_RE, text, at);
-    const endsLine = whole.length > 0 && !",;".includes(whole[whole.length - 1] ?? "") && stickyTest(LINE_TAIL_BLANK_OR_COMMENT_RE, text, at + whole.length);
-    if (endsLine) {
-      return { start: at, end: at + whole.length, resume: at + whole.length, quoted: false, configLike: true };
-    }
-  }
-  const run = stickyMatch(UNQUOTED_VALUE_RUN_RE, text, at);
-  if (run.length === 0)
-    return null;
-  return { start: at, end: at + run.length, resume: at + run.length, quoted: false, configLike: context === "config" };
-}
-var NON_SPACE_RUN_RE = /\S+/y;
-var LINE_TAIL_BLANK_OR_COMMENT_RE = /[ \t]*(?:(?:#|\/\/).*)?(?:[\n\r]|$)/y;
-var UNQUOTED_VALUE_RUN_RE = /[^\s"'`,;)\]}&]+/y;
-function stickyMatch(re, text, at) {
-  re.lastIndex = at;
-  return re.exec(text)?.[0] ?? "";
-}
-function stickyTest(re, text, at) {
-  re.lastIndex = at;
-  return re.test(text);
-}
-var KEY_RUN_RE = /(?<![\w$])[A-Za-z_$][\w$.-]*/g;
-var KEY_SEPARATOR_RE = new RegExp(String.raw`\]?(?:[ \t]*:[ \t]*[A-Za-z_$][\w$.]*(?:<[^<>\n]{0,80}>)?(?:\[\])*` + String.raw`(?:[ \t]*\|[ \t]*[A-Za-z_$][\w$.]*(?:\[\])*)*(?=[ \t]*=(?![=>])))?` + String.raw`[ \t]*(?::=|=>|={1,3}|:)(?![=:])[ \t]*`, "y");
-var WORD_CHAR_RE = /[\w$]/;
-var CONFIG_LINE_PREFIX_RE = /^[ \t]*(?:(?:export|set|ENV|ARG)[ \t]+|-[ \t]+)?$/;
-var MAX_CONFIG_LINE_PREFIX = 256;
-function keyQuoteCandidates(text, keyAt, minStart) {
-  const out = [];
-  const followsWord = (start) => start > 0 && WORD_CHAR_RE.test(text[start - 1] ?? "");
-  const prev = text[keyAt - 1] ?? "";
-  if (keyAt - 2 >= minStart && text[keyAt - 2] === "\\" && QUOTES.has(prev) && !followsWord(keyAt - 2)) {
-    out.push("\\" + prev);
-  }
-  if (keyAt - 1 >= minStart && (QUOTES.has(prev) || prev === "\\") && !followsWord(keyAt - 1)) {
-    out.push(prev);
-  }
-  out.push("");
-  return out;
-}
-function matchKeySeparator(text, keyAt, keyEnd, minStart) {
-  for (const quote of keyQuoteCandidates(text, keyAt, minStart)) {
-    if (!text.startsWith(quote, keyEnd))
-      continue;
-    KEY_SEPARATOR_RE.lastIndex = keyEnd + quote.length;
-    if (KEY_SEPARATOR_RE.test(text))
-      return { matchStart: keyAt - quote.length, valueAt: KEY_SEPARATOR_RE.lastIndex };
-  }
-  return null;
-}
-function valueContextFor(key, text, lineStart, matchStart) {
-  if (key.includes("."))
-    return "code";
-  const prev = matchStart > lineStart ? text[matchStart - 1] ?? "" : "";
-  if (prev !== "" && "-?&;".includes(prev) || key.includes("-"))
-    return "config";
-  if (matchStart - lineStart > MAX_CONFIG_LINE_PREFIX)
-    return "code";
-  return CONFIG_LINE_PREFIX_RE.test(text.slice(lineStart, matchStart)) ? "config-line" : "code";
-}
-function redactSensitiveAssignments(text) {
-  let out = "";
-  let cursor = 0;
-  let lineStart = 0;
-  let scanned = 0;
-  let searchFrom = 0;
-  for (; ; ) {
-    KEY_RUN_RE.lastIndex = searchFrom;
-    const m = KEY_RUN_RE.exec(text);
-    if (m === null)
-      break;
-    const key = m[0];
-    const keyEnd = m.index + key.length;
-    const sep3 = matchKeySeparator(text, m.index, keyEnd, searchFrom);
-    searchFrom = keyEnd;
-    if (sep3 === null)
-      continue;
-    searchFrom = sep3.valueAt;
-    if (!isSensitiveKey(key))
-      continue;
-    for (; scanned < sep3.matchStart; scanned++) {
-      if (text.charCodeAt(scanned) === 10)
-        lineStart = scanned + 1;
-    }
-    const span = readQuotedValue(text, sep3.valueAt) ?? readUnquotedValue(text, sep3.valueAt, valueContextFor(key, text, lineStart, sep3.matchStart));
-    if (span === null)
-      continue;
-    const value = text.slice(span.start, span.end);
-    if (!shouldMaskValue(value, span))
-      continue;
-    if (isLoneWeakKey(key) && isDelimitedWordSequence(value.trim()))
-      continue;
-    out += text.slice(cursor, span.start) + maskSecret(value);
-    cursor = span.end;
-    searchFrom = span.resume;
-  }
-  return out + text.slice(cursor);
-}
-var CLI_FLAG_SOURCE = String.raw`(?<![\w-])(?<flag>--?[A-Za-z][\w-]*)(?:[ \t]+|["'\x60][ \t]*,[ \t]*)(?=\\?["'\x60]|[^\s-])`;
-function redactSensitiveCliFlags(text) {
-  const re = new RegExp(CLI_FLAG_SOURCE, "g");
-  let out = "";
-  let cursor = 0;
-  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
-    const flag = (m.groups?.["flag"] ?? "").replace(/^-+/, "");
-    if (!isSensitiveKey(flag))
-      continue;
-    const valueAt = re.lastIndex;
-    const span = readQuotedValue(text, valueAt) ?? readUnquotedValue(text, valueAt, "config");
-    if (span === null)
-      continue;
-    const value = text.slice(span.start, span.end);
-    if (!shouldMaskValue(value, span))
-      continue;
-    out += text.slice(cursor, span.start) + maskSecret(value);
-    cursor = span.end;
-    re.lastIndex = span.resume;
-  }
-  return out + text.slice(cursor);
-}
-var CANDIDATE_TOKEN_RE = new RegExp(String.raw`(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{${MIN_ENTROPY_TOKEN_LENGTH},}={0,2}(?![A-Za-z0-9+/_=-])`, "g");
-function isHumanReadableToken(token) {
-  const segments = token.split(/[/\\]+/).filter((segment) => segment.length > 0);
-  return segments.length > 0 && segments.every(isWordlike);
-}
-function redactHighEntropyTokens(text) {
-  return text.replace(CANDIDATE_TOKEN_RE, (token) => shannonEntropy(token) >= MIN_ENTROPY_BITS && !isHumanReadableToken(token) ? maskSecret(token) : token);
-}
-
-// packages/core/dist/walker.js
-var import_ignore = __toESM(require_ignore(), 1);
-import { execFileSync } from "child_process";
-import { lstat, readFile, stat as stat2 } from "fs/promises";
-import { join, resolve as resolve3 } from "path";
-
 // node_modules/tinyglobby/dist/index.mjs
 import { readdir, readdirSync, realpath, realpathSync, stat, statSync } from "fs";
 import { isAbsolute, posix, resolve as resolve2 } from "path";
 import { fileURLToPath } from "url";
-
-// node_modules/fdir/dist/index.mjs
-import { createRequire } from "module";
-import { basename, dirname, normalize, relative, resolve, sep } from "path";
-import * as nativeFs from "fs";
-var __require = /* @__PURE__ */ createRequire(import.meta.url);
-function cleanPath(path) {
-  let normalized = normalize(path);
-  if (normalized.length > 1 && normalized[normalized.length - 1] === sep) normalized = normalized.substring(0, normalized.length - 1);
-  return normalized;
-}
-var SLASHES_REGEX = /[\\/]/g;
-function convertSlashes(path, separator) {
-  return path.replace(SLASHES_REGEX, separator);
-}
-var WINDOWS_ROOT_DIR_REGEX = /^[a-z]:[\\/]$/i;
-function isRootDirectory(path) {
-  return path === "/" || WINDOWS_ROOT_DIR_REGEX.test(path);
-}
-function normalizePath(path, options) {
-  const { resolvePaths, normalizePath: normalizePath$1, pathSeparator } = options;
-  const pathNeedsCleaning = process.platform === "win32" && path.includes("/") || path.startsWith(".");
-  if (resolvePaths) path = resolve(path);
-  if (normalizePath$1 || pathNeedsCleaning) path = cleanPath(path);
-  if (path === ".") return "";
-  const needsSeperator = path[path.length - 1] !== pathSeparator;
-  return convertSlashes(needsSeperator ? path + pathSeparator : path, pathSeparator);
-}
-function joinPathWithBasePath(filename, directoryPath) {
-  return directoryPath + filename;
-}
-function joinPathWithRelativePath(root, options) {
-  return function(filename, directoryPath) {
-    const sameRoot = directoryPath.startsWith(root);
-    if (sameRoot) return directoryPath.slice(root.length) + filename;
-    else return convertSlashes(relative(root, directoryPath), options.pathSeparator) + options.pathSeparator + filename;
-  };
-}
-function joinPath(filename) {
-  return filename;
-}
-function joinDirectoryPath(filename, directoryPath, separator) {
-  return directoryPath + filename + separator;
-}
-function build$7(root, options) {
-  const { relativePaths, includeBasePath } = options;
-  return relativePaths && root ? joinPathWithRelativePath(root, options) : includeBasePath ? joinPathWithBasePath : joinPath;
-}
-function pushDirectoryWithRelativePath(root) {
-  return function(directoryPath, paths) {
-    paths.push(directoryPath.substring(root.length) || ".");
-  };
-}
-function pushDirectoryFilterWithRelativePath(root) {
-  return function(directoryPath, paths, filters) {
-    const relativePath = directoryPath.substring(root.length) || ".";
-    if (filters.every((filter) => filter(relativePath, true))) paths.push(relativePath);
-  };
-}
-var pushDirectory = (directoryPath, paths) => {
-  paths.push(directoryPath || ".");
-};
-var pushDirectoryFilter = (directoryPath, paths, filters) => {
-  const path = directoryPath || ".";
-  if (filters.every((filter) => filter(path, true))) paths.push(path);
-};
-var empty$2 = () => {
-};
-function build$6(root, options) {
-  const { includeDirs, filters, relativePaths } = options;
-  if (!includeDirs) return empty$2;
-  if (relativePaths) return filters && filters.length ? pushDirectoryFilterWithRelativePath(root) : pushDirectoryWithRelativePath(root);
-  return filters && filters.length ? pushDirectoryFilter : pushDirectory;
-}
-var pushFileFilterAndCount = (filename, _paths, counts, filters) => {
-  if (filters.every((filter) => filter(filename, false))) counts.files++;
-};
-var pushFileFilter = (filename, paths, _counts, filters) => {
-  if (filters.every((filter) => filter(filename, false))) paths.push(filename);
-};
-var pushFileCount = (_filename, _paths, counts, _filters) => {
-  counts.files++;
-};
-var pushFile = (filename, paths) => {
-  paths.push(filename);
-};
-var empty$1 = () => {
-};
-function build$5(options) {
-  const { excludeFiles, filters, onlyCounts } = options;
-  if (excludeFiles) return empty$1;
-  if (filters && filters.length) return onlyCounts ? pushFileFilterAndCount : pushFileFilter;
-  else if (onlyCounts) return pushFileCount;
-  else return pushFile;
-}
-var getArray = (paths) => {
-  return paths;
-};
-var getArrayGroup = () => {
-  return [""].slice(0, 0);
-};
-function build$4(options) {
-  return options.group ? getArrayGroup : getArray;
-}
-var groupFiles = (groups, directory, files) => {
-  groups.push({
-    directory,
-    files,
-    dir: directory
-  });
-};
-var empty = () => {
-};
-function build$3(options) {
-  return options.group ? groupFiles : empty;
-}
-var resolveSymlinksAsync = function(path, state, callback$1) {
-  const { queue, fs, options: { suppressErrors } } = state;
-  queue.enqueue();
-  fs.realpath(path, (error, resolvedPath) => {
-    if (error) return queue.dequeue(suppressErrors ? null : error, state);
-    fs.stat(resolvedPath, (error$1, stat4) => {
-      if (error$1) return queue.dequeue(suppressErrors ? null : error$1, state);
-      if (stat4.isDirectory() && isRecursive(path, resolvedPath, state)) return queue.dequeue(null, state);
-      callback$1(stat4, resolvedPath);
-      queue.dequeue(null, state);
-    });
-  });
-};
-var resolveSymlinks = function(path, state, callback$1) {
-  const { queue, fs, options: { suppressErrors } } = state;
-  queue.enqueue();
-  try {
-    const resolvedPath = fs.realpathSync(path);
-    const stat4 = fs.statSync(resolvedPath);
-    if (stat4.isDirectory() && isRecursive(path, resolvedPath, state)) return;
-    callback$1(stat4, resolvedPath);
-  } catch (e) {
-    if (!suppressErrors) throw e;
-  }
-};
-function build$2(options, isSynchronous) {
-  if (!options.resolveSymlinks || options.excludeSymlinks) return null;
-  return isSynchronous ? resolveSymlinks : resolveSymlinksAsync;
-}
-function isRecursive(path, resolved, state) {
-  if (state.options.useRealPaths) return isRecursiveUsingRealPaths(resolved, state);
-  let parent = dirname(path);
-  let depth = 1;
-  while (parent !== state.root && depth < 2) {
-    const resolvedPath = state.symlinks.get(parent);
-    const isSameRoot = !!resolvedPath && (resolvedPath === resolved || resolvedPath.startsWith(resolved) || resolved.startsWith(resolvedPath));
-    if (isSameRoot) depth++;
-    else parent = dirname(parent);
-  }
-  state.symlinks.set(path, resolved);
-  return depth > 1;
-}
-function isRecursiveUsingRealPaths(resolved, state) {
-  return state.visited.includes(resolved + state.options.pathSeparator);
-}
-var onlyCountsSync = (state) => {
-  return state.counts;
-};
-var groupsSync = (state) => {
-  return state.groups;
-};
-var defaultSync = (state) => {
-  return state.paths;
-};
-var limitFilesSync = (state) => {
-  return state.paths.slice(0, state.options.maxFiles);
-};
-var onlyCountsAsync = (state, error, callback$1) => {
-  report(error, callback$1, state.counts, state.options.suppressErrors);
-  return null;
-};
-var defaultAsync = (state, error, callback$1) => {
-  report(error, callback$1, state.paths, state.options.suppressErrors);
-  return null;
-};
-var limitFilesAsync = (state, error, callback$1) => {
-  report(error, callback$1, state.paths.slice(0, state.options.maxFiles), state.options.suppressErrors);
-  return null;
-};
-var groupsAsync = (state, error, callback$1) => {
-  report(error, callback$1, state.groups, state.options.suppressErrors);
-  return null;
-};
-function report(error, callback$1, output, suppressErrors) {
-  if (error && !suppressErrors) callback$1(error, output);
-  else callback$1(null, output);
-}
-function build$1(options, isSynchronous) {
-  const { onlyCounts, group, maxFiles } = options;
-  if (onlyCounts) return isSynchronous ? onlyCountsSync : onlyCountsAsync;
-  else if (group) return isSynchronous ? groupsSync : groupsAsync;
-  else if (maxFiles) return isSynchronous ? limitFilesSync : limitFilesAsync;
-  else return isSynchronous ? defaultSync : defaultAsync;
-}
-var readdirOpts = { withFileTypes: true };
-var walkAsync = (state, crawlPath, directoryPath, currentDepth, callback$1) => {
-  state.queue.enqueue();
-  if (currentDepth < 0) return state.queue.dequeue(null, state);
-  const { fs } = state;
-  state.visited.push(crawlPath);
-  state.counts.directories++;
-  fs.readdir(crawlPath || ".", readdirOpts, (error, entries = []) => {
-    callback$1(entries, directoryPath, currentDepth);
-    state.queue.dequeue(state.options.suppressErrors ? null : error, state);
-  });
-};
-var walkSync = (state, crawlPath, directoryPath, currentDepth, callback$1) => {
-  const { fs } = state;
-  if (currentDepth < 0) return;
-  state.visited.push(crawlPath);
-  state.counts.directories++;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(crawlPath || ".", readdirOpts);
-  } catch (e) {
-    if (!state.options.suppressErrors) throw e;
-  }
-  callback$1(entries, directoryPath, currentDepth);
-};
-function build(isSynchronous) {
-  return isSynchronous ? walkSync : walkAsync;
-}
-var Queue = class {
-  count = 0;
-  constructor(onQueueEmpty) {
-    this.onQueueEmpty = onQueueEmpty;
-  }
-  enqueue() {
-    this.count++;
-    return this.count;
-  }
-  dequeue(error, output) {
-    if (this.onQueueEmpty && (--this.count <= 0 || error)) {
-      this.onQueueEmpty(error, output);
-      if (error) {
-        output.controller.abort();
-        this.onQueueEmpty = void 0;
-      }
-    }
-  }
-};
-var Counter = class {
-  _files = 0;
-  _directories = 0;
-  set files(num) {
-    this._files = num;
-  }
-  get files() {
-    return this._files;
-  }
-  set directories(num) {
-    this._directories = num;
-  }
-  get directories() {
-    return this._directories;
-  }
-  /**
-  * @deprecated use `directories` instead
-  */
-  /* c8 ignore next 3 */
-  get dirs() {
-    return this._directories;
-  }
-};
-var Aborter = class {
-  aborted = false;
-  abort() {
-    this.aborted = true;
-  }
-};
-var Walker = class {
-  root;
-  isSynchronous;
-  state;
-  joinPath;
-  pushDirectory;
-  pushFile;
-  getArray;
-  groupFiles;
-  resolveSymlink;
-  walkDirectory;
-  callbackInvoker;
-  constructor(root, options, callback$1) {
-    this.isSynchronous = !callback$1;
-    this.callbackInvoker = build$1(options, this.isSynchronous);
-    this.root = normalizePath(root, options);
-    this.state = {
-      root: isRootDirectory(this.root) ? this.root : this.root.slice(0, -1),
-      paths: [""].slice(0, 0),
-      groups: [],
-      counts: new Counter(),
-      options,
-      queue: new Queue((error, state) => this.callbackInvoker(state, error, callback$1)),
-      symlinks: /* @__PURE__ */ new Map(),
-      visited: [""].slice(0, 0),
-      controller: new Aborter(),
-      fs: options.fs || nativeFs
-    };
-    this.joinPath = build$7(this.root, options);
-    this.pushDirectory = build$6(this.root, options);
-    this.pushFile = build$5(options);
-    this.getArray = build$4(options);
-    this.groupFiles = build$3(options);
-    this.resolveSymlink = build$2(options, this.isSynchronous);
-    this.walkDirectory = build(this.isSynchronous);
-  }
-  start() {
-    this.pushDirectory(this.root, this.state.paths, this.state.options.filters);
-    this.walkDirectory(this.state, this.root, this.root, this.state.options.maxDepth, this.walk);
-    return this.isSynchronous ? this.callbackInvoker(this.state, null) : null;
-  }
-  walk = (entries, directoryPath, depth) => {
-    const { paths, options: { filters, resolveSymlinks: resolveSymlinks$1, excludeSymlinks, exclude, maxFiles, signal, useRealPaths, pathSeparator }, controller } = this.state;
-    if (controller.aborted || signal && signal.aborted || maxFiles && paths.length > maxFiles) return;
-    const files = this.getArray(this.state.paths);
-    for (let i = 0; i < entries.length; ++i) {
-      const entry = entries[i];
-      if (entry.isFile() || entry.isSymbolicLink() && !resolveSymlinks$1 && !excludeSymlinks) {
-        const filename = this.joinPath(entry.name, directoryPath);
-        this.pushFile(filename, files, this.state.counts, filters);
-      } else if (entry.isDirectory()) {
-        let path = joinDirectoryPath(entry.name, directoryPath, this.state.options.pathSeparator);
-        if (exclude && exclude(entry.name, path)) continue;
-        this.pushDirectory(path, paths, filters);
-        this.walkDirectory(this.state, path, path, depth - 1, this.walk);
-      } else if (this.resolveSymlink && entry.isSymbolicLink()) {
-        let path = joinPathWithBasePath(entry.name, directoryPath);
-        this.resolveSymlink(path, this.state, (stat4, resolvedPath) => {
-          if (stat4.isDirectory()) {
-            resolvedPath = normalizePath(resolvedPath, this.state.options);
-            if (exclude && exclude(entry.name, useRealPaths ? resolvedPath : path + pathSeparator)) return;
-            this.walkDirectory(this.state, resolvedPath, useRealPaths ? resolvedPath : path + pathSeparator, depth - 1, this.walk);
-          } else {
-            resolvedPath = useRealPaths ? resolvedPath : path;
-            const filename = basename(resolvedPath);
-            const directoryPath$1 = normalizePath(dirname(resolvedPath), this.state.options);
-            resolvedPath = this.joinPath(filename, directoryPath$1);
-            this.pushFile(resolvedPath, files, this.state.counts, filters);
-          }
-        });
-      }
-    }
-    this.groupFiles(this.state.groups, directoryPath, files);
-  };
-};
-function promise(root, options) {
-  return new Promise((resolve$1, reject) => {
-    callback(root, options, (err, output) => {
-      if (err) return reject(err);
-      resolve$1(output);
-    });
-  });
-}
-function callback(root, options, callback$1) {
-  let walker = new Walker(root, options, callback$1);
-  walker.start();
-}
-function sync(root, options) {
-  const walker = new Walker(root, options);
-  return walker.start();
-}
-var APIBuilder = class {
-  constructor(root, options) {
-    this.root = root;
-    this.options = options;
-  }
-  withPromise() {
-    return promise(this.root, this.options);
-  }
-  withCallback(cb) {
-    callback(this.root, this.options, cb);
-  }
-  sync() {
-    return sync(this.root, this.options);
-  }
-};
-var pm = null;
-try {
-  __require.resolve("picomatch");
-  pm = __require("picomatch");
-} catch {
-}
-var Builder = class {
-  globCache = {};
-  options = {
-    maxDepth: Infinity,
-    suppressErrors: true,
-    pathSeparator: sep,
-    filters: []
-  };
-  globFunction;
-  constructor(options) {
-    this.options = {
-      ...this.options,
-      ...options
-    };
-    this.globFunction = this.options.globFunction;
-  }
-  group() {
-    this.options.group = true;
-    return this;
-  }
-  withPathSeparator(separator) {
-    this.options.pathSeparator = separator;
-    return this;
-  }
-  withBasePath() {
-    this.options.includeBasePath = true;
-    return this;
-  }
-  withRelativePaths() {
-    this.options.relativePaths = true;
-    return this;
-  }
-  withDirs() {
-    this.options.includeDirs = true;
-    return this;
-  }
-  withMaxDepth(depth) {
-    this.options.maxDepth = depth;
-    return this;
-  }
-  withMaxFiles(limit) {
-    this.options.maxFiles = limit;
-    return this;
-  }
-  withFullPaths() {
-    this.options.resolvePaths = true;
-    this.options.includeBasePath = true;
-    return this;
-  }
-  withErrors() {
-    this.options.suppressErrors = false;
-    return this;
-  }
-  withSymlinks({ resolvePaths = true } = {}) {
-    this.options.resolveSymlinks = true;
-    this.options.useRealPaths = resolvePaths;
-    return this.withFullPaths();
-  }
-  withAbortSignal(signal) {
-    this.options.signal = signal;
-    return this;
-  }
-  normalize() {
-    this.options.normalizePath = true;
-    return this;
-  }
-  filter(predicate) {
-    this.options.filters.push(predicate);
-    return this;
-  }
-  onlyDirs() {
-    this.options.excludeFiles = true;
-    this.options.includeDirs = true;
-    return this;
-  }
-  exclude(predicate) {
-    this.options.exclude = predicate;
-    return this;
-  }
-  onlyCounts() {
-    this.options.onlyCounts = true;
-    return this;
-  }
-  crawl(root) {
-    return new APIBuilder(root || ".", this.options);
-  }
-  withGlobFunction(fn) {
-    this.globFunction = fn;
-    return this;
-  }
-  /**
-  * @deprecated Pass options using the constructor instead:
-  * ```ts
-  * new fdir(options).crawl("/path/to/root");
-  * ```
-  * This method will be removed in v7.0
-  */
-  /* c8 ignore next 4 */
-  crawlWithOptions(root, options) {
-    this.options = {
-      ...this.options,
-      ...options
-    };
-    return new APIBuilder(root || ".", this.options);
-  }
-  glob(...patterns) {
-    if (this.globFunction) return this.globWithOptions(patterns);
-    return this.globWithOptions(patterns, ...[{ dot: true }]);
-  }
-  globWithOptions(patterns, ...options) {
-    const globFn = this.globFunction || pm;
-    if (!globFn) throw new Error("Please specify a glob function to use glob matching.");
-    var isMatch = this.globCache[patterns.join("\0")];
-    if (!isMatch) {
-      isMatch = globFn(patterns, ...options);
-      this.globCache[patterns.join("\0")] = isMatch;
-    }
-    this.options.filters.push((path) => isMatch(path));
-    return this;
-  }
-};
-
-// node_modules/tinyglobby/dist/index.mjs
-var import_picomatch = __toESM(require_picomatch2(), 1);
-var isReadonlyArray = Array.isArray;
-var BACKSLASHES = /\\/g;
-var DRIVE_RELATIVE_PATH = /^[A-Za-z]:$/;
-var isWin = process.platform === "win32";
-var ONLY_PARENT_DIRECTORIES = /^(\/?\.\.)+$/;
 function getPartialMatcher(patterns, options = {}) {
   const patternsCount = patterns.length;
   const patternsParts = Array(patternsCount);
@@ -18899,8 +18841,6 @@ function getPartialMatcher(patterns, options = {}) {
     return false;
   };
 }
-var WIN32_ROOT_DIR = /^[A-Z]:\/$/i;
-var isRoot = isWin ? (p) => WIN32_ROOT_DIR.test(p) : (p) => p === "/";
 function buildFormat(cwd, root, absolute) {
   if (cwd === root || root.startsWith(`${cwd}/`)) {
     if (absolute) {
@@ -18931,17 +18871,11 @@ function buildRelative(cwd, root) {
 function ensureNonDriveRelativePath(path) {
   return path.replace(DRIVE_RELATIVE_PATH, (match) => `${match}/`);
 }
-var splitPatternOptions = { parts: true };
 function splitPattern(path) {
   var _result$parts;
   const result = import_picomatch.default.scan(path, splitPatternOptions);
   return ((_result$parts = result.parts) === null || _result$parts === void 0 ? void 0 : _result$parts.length) ? result.parts : [path];
 }
-var POSIX_UNESCAPED_GLOB_SYMBOLS = /(?<!\\)([()[\]{}*?|]|^!|[!+@](?=\()|\\(?![()[\]{}!*+?@|]))/g;
-var WIN32_UNESCAPED_GLOB_SYMBOLS = /(?<!\\)([()[\]{}]|^!|[!+@](?=\())/g;
-var escapePosixPath = (path) => path.replace(POSIX_UNESCAPED_GLOB_SYMBOLS, "\\$&");
-var escapeWin32Path = (path) => path.replace(WIN32_UNESCAPED_GLOB_SYMBOLS, "\\$&");
-var escapePath = isWin ? escapeWin32Path : escapePosixPath;
 function isDynamicPattern(pattern, options) {
   if ((options === null || options === void 0 ? void 0 : options.caseSensitiveMatch) === false) return true;
   const scan = import_picomatch.default.scan(pattern);
@@ -18953,8 +18887,6 @@ function log(...tasks) {
 function ensureStringArray(value) {
   return typeof value === "string" ? [value] : value !== null && value !== void 0 ? value : [];
 }
-var PARENT_DIRECTORY = /^(\/?\.\.)+/;
-var ESCAPING_BACKSLASHES = /\\(?=[()[\]{}!*+?@|])/g;
 function normalizePattern(pattern, opts, props, isIgnore) {
   var _PARENT_DIRECTORY$exe;
   const cwd = opts.cwd;
@@ -19082,13 +19014,6 @@ function formatPaths(paths, mapper) {
   if (mapper) for (let i = paths.length - 1; i >= 0; i--) paths[i] = mapper(paths[i]);
   return paths;
 }
-var defaultOptions = {
-  caseSensitiveMatch: true,
-  debug: !!process.env.TINYGLOBBY_DEBUG,
-  expandDirectories: true,
-  followSymbolicLinks: true,
-  onlyFiles: true
-};
 function getOptions(options) {
   const opts = Object.assign({}, options);
   for (const key in defaultOptions) if (opts[key] === void 0) Object.assign(opts, { [key]: defaultOptions[key] });
@@ -19117,38 +19042,52 @@ async function glob(globInput, options) {
   const [crawler, relative2] = getCrawler(globInput, options);
   return crawler ? formatPaths(await crawler.withPromise(), relative2) : [];
 }
+var import_picomatch, isReadonlyArray, BACKSLASHES, DRIVE_RELATIVE_PATH, isWin, ONLY_PARENT_DIRECTORIES, WIN32_ROOT_DIR, isRoot, splitPatternOptions, POSIX_UNESCAPED_GLOB_SYMBOLS, WIN32_UNESCAPED_GLOB_SYMBOLS, escapePosixPath, escapeWin32Path, escapePath, PARENT_DIRECTORY, ESCAPING_BACKSLASHES, defaultOptions;
+var init_dist2 = __esm({
+  "node_modules/tinyglobby/dist/index.mjs"() {
+    "use strict";
+    init_dist();
+    import_picomatch = __toESM(require_picomatch2(), 1);
+    isReadonlyArray = Array.isArray;
+    BACKSLASHES = /\\/g;
+    DRIVE_RELATIVE_PATH = /^[A-Za-z]:$/;
+    isWin = process.platform === "win32";
+    ONLY_PARENT_DIRECTORIES = /^(\/?\.\.)+$/;
+    WIN32_ROOT_DIR = /^[A-Z]:\/$/i;
+    isRoot = isWin ? (p) => WIN32_ROOT_DIR.test(p) : (p) => p === "/";
+    splitPatternOptions = { parts: true };
+    POSIX_UNESCAPED_GLOB_SYMBOLS = /(?<!\\)([()[\]{}*?|]|^!|[!+@](?=\()|\\(?![()[\]{}!*+?@|]))/g;
+    WIN32_UNESCAPED_GLOB_SYMBOLS = /(?<!\\)([()[\]{}]|^!|[!+@](?=\())/g;
+    escapePosixPath = (path) => path.replace(POSIX_UNESCAPED_GLOB_SYMBOLS, "\\$&");
+    escapeWin32Path = (path) => path.replace(WIN32_UNESCAPED_GLOB_SYMBOLS, "\\$&");
+    escapePath = isWin ? escapeWin32Path : escapePosixPath;
+    PARENT_DIRECTORY = /^(\/?\.\.)+/;
+    ESCAPING_BACKSLASHES = /\\(?=[()[\]{}!*+?@|])/g;
+    defaultOptions = {
+      caseSensitiveMatch: true,
+      debug: !!process.env.TINYGLOBBY_DEBUG,
+      expandDirectories: true,
+      followSymbolicLinks: true,
+      onlyFiles: true
+    };
+  }
+});
 
 // packages/core/dist/classifier.js
-var SKILL_MD_BASENAMES = /* @__PURE__ */ new Set([
-  "skill.md",
-  "claude.md",
-  "agents.md",
-  ".cursorrules",
-  ".windsurfrules",
-  "copilot-instructions.md"
-]);
-var MCP_MANIFEST_BASENAMES = /* @__PURE__ */ new Set([
-  "mcp.json",
-  ".mcp.json",
-  "mcp-config.json",
-  "tools.json",
-  "claude_desktop_config.json"
-]);
-var CONFIG_EXTENSIONS = /* @__PURE__ */ new Set([".json", ".yaml", ".yml", ".toml"]);
 function toPosix(path) {
   return path.replace(/\\/g, "/");
 }
-function extensionOf2(basename2) {
-  const dot = basename2.lastIndexOf(".");
-  return dot > 0 ? basename2.slice(dot) : "";
+function extensionOf2(basename3) {
+  const dot = basename3.lastIndexOf(".");
+  return dot > 0 ? basename3.slice(dot) : "";
 }
 function classifyFile(relativePath) {
   const path = toPosix(relativePath);
   const lowerPath = path.toLowerCase();
-  const basename2 = lowerPath.slice(lowerPath.lastIndexOf("/") + 1);
-  const ext = extensionOf2(basename2);
+  const basename3 = lowerPath.slice(lowerPath.lastIndexOf("/") + 1);
+  const ext = extensionOf2(basename3);
   const tags = /* @__PURE__ */ new Set();
-  if (basename2.startsWith(".env"))
+  if (basename3.startsWith(".env"))
     tags.add("env");
   if (isJsTsPath(path))
     tags.add("js-ts");
@@ -19156,35 +19095,45 @@ function classifyFile(relativePath) {
     tags.add("sql");
   if (ext === ".py")
     tags.add("python");
-  if (SKILL_MD_BASENAMES.has(basename2))
+  if (SKILL_MD_BASENAMES.has(basename3))
     tags.add("skill-md");
-  if (MCP_MANIFEST_BASENAMES.has(basename2) || lowerPath.includes(".cursor/mcp.json") || lowerPath.includes("claude_desktop_config.json")) {
+  if (MCP_MANIFEST_BASENAMES.has(basename3) || lowerPath.includes(".cursor/mcp.json") || lowerPath.includes("claude_desktop_config.json")) {
     tags.add("mcp-manifest");
   }
-  if (CONFIG_EXTENSIONS.has(ext) || basename2.startsWith("next.config.") || basename2 === "vercel.json") {
+  if (CONFIG_EXTENSIONS.has(ext) || basename3.startsWith("next.config.") || basename3 === "vercel.json") {
     tags.add("config");
   }
   tags.add("any");
   return tags;
 }
+var SKILL_MD_BASENAMES, MCP_MANIFEST_BASENAMES, CONFIG_EXTENSIONS;
+var init_classifier = __esm({
+  "packages/core/dist/classifier.js"() {
+    "use strict";
+    init_js_ast();
+    SKILL_MD_BASENAMES = /* @__PURE__ */ new Set([
+      "skill.md",
+      "claude.md",
+      "agents.md",
+      ".cursorrules",
+      ".windsurfrules",
+      "copilot-instructions.md"
+    ]);
+    MCP_MANIFEST_BASENAMES = /* @__PURE__ */ new Set([
+      "mcp.json",
+      ".mcp.json",
+      "mcp-config.json",
+      "tools.json",
+      "claude_desktop_config.json"
+    ]);
+    CONFIG_EXTENSIONS = /* @__PURE__ */ new Set([".json", ".yaml", ".yml", ".toml"]);
+  }
+});
 
 // packages/core/dist/walker.js
-var MAX_FILE_BYTES = 1048576;
-var BINARY_SNIFF_BYTES = 8192;
-var READ_CONCURRENCY = 32;
-var GIT_TIMEOUT_MS = 15e3;
-var GIT_MAX_BUFFER = 64 * 1024 * 1024;
-var ALWAYS_IGNORED = Object.freeze([
-  "**/node_modules/**",
-  "**/.git/**",
-  "**/dist/**",
-  "**/build/**",
-  "**/.next/**",
-  "**/coverage/**",
-  "**/package-lock.json",
-  "**/pnpm-lock.yaml",
-  "**/yarn.lock"
-]);
+import { execFileSync } from "child_process";
+import { lstat, readFile, stat as stat2 } from "fs/promises";
+import { join, resolve as resolve3 } from "path";
 function toPosix2(path) {
   return path.replace(/\\/g, "/").replace(/^\.\//, "");
 }
@@ -19233,14 +19182,19 @@ async function mapWithConcurrency(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 }
-async function loadFile(rootDir, posixPath) {
+async function loadFile(rootDir, posixPath, maxBytes, oversized) {
   const absolute = join(rootDir, posixPath);
   try {
     const info = await lstat(absolute);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES)
+    if (!info.isFile())
       return null;
+    if (info.size > maxBytes) {
+      if (CODE_FILE_RE.test(posixPath))
+        oversized.push(posixPath);
+      return null;
+    }
     const buffer = await readFile(absolute);
-    if (buffer.length > MAX_FILE_BYTES)
+    if (buffer.length > maxBytes)
       return null;
     if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0))
       return null;
@@ -19256,36 +19210,61 @@ async function loadFile(rootDir, posixPath) {
     return null;
   }
 }
-async function walkWorkspace(rootDir, config) {
+async function walkWorkspace(rootDir, config, options = {}) {
+  const untrusted = options.untrusted === true;
   const root = resolve3(rootDir);
   const rootInfo = await stat2(root);
   if (!rootInfo.isDirectory())
     throw new Error(`Scan root is not a directory: ${root}`);
   const gitTrackedFiles = listGitTrackedFiles(root);
-  const vetdockIgnore = (0, import_ignore.default)().add(await readOptionalText(join(root, ".vetdockignore"))).add([...config.ignorePaths]);
-  const gitIgnore = (0, import_ignore.default)().add(await readOptionalText(join(root, ".gitignore")));
+  const vetdockIgnore = (0, import_ignore.default)().add(untrusted ? "" : await readOptionalText(join(root, ".vetdockignore"))).add([...config.ignorePaths]);
+  const gitIgnore = (0, import_ignore.default)().add(untrusted ? "" : await readOptionalText(join(root, ".gitignore")));
   const discovered = await glob("**/*", {
     cwd: root,
     dot: true,
     onlyFiles: true,
     followSymbolicLinks: false,
-    ignore: [...ALWAYS_IGNORED],
+    ignore: [...untrusted ? UNTRUSTED_IGNORED : ALWAYS_IGNORED],
     expandDirectories: false
   });
   const candidates = [...new Set(discovered.map(toPosix2))].filter((p) => p.length > 0 && !p.startsWith("../") && !p.startsWith("/")).filter((p) => !safeIgnores(vetdockIgnore, p)).filter((p) => gitTrackedFiles.has(p) || isEnvPath(p) || !safeIgnores(gitIgnore, p)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) => loadFile(root, p));
+  const oversizedFiles = [];
+  const maxBytes = untrusted ? MAX_UNTRUSTED_FILE_BYTES : MAX_FILE_BYTES;
+  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) => loadFile(root, p, maxBytes, oversizedFiles));
   const files = loaded.filter((file) => file !== null);
-  return { files, gitTrackedFiles };
+  return { files, gitTrackedFiles, oversizedFiles: oversizedFiles.sort() };
 }
+var import_ignore, MAX_FILE_BYTES, MAX_UNTRUSTED_FILE_BYTES, BINARY_SNIFF_BYTES, READ_CONCURRENCY, GIT_TIMEOUT_MS, GIT_MAX_BUFFER, ALWAYS_IGNORED, UNTRUSTED_IGNORED, CODE_FILE_RE;
+var init_walker = __esm({
+  "packages/core/dist/walker.js"() {
+    "use strict";
+    import_ignore = __toESM(require_ignore(), 1);
+    init_dist2();
+    init_classifier();
+    init_js_ast();
+    MAX_FILE_BYTES = 1048576;
+    MAX_UNTRUSTED_FILE_BYTES = 5 * 1048576;
+    BINARY_SNIFF_BYTES = 8192;
+    READ_CONCURRENCY = 32;
+    GIT_TIMEOUT_MS = 15e3;
+    GIT_MAX_BUFFER = 64 * 1024 * 1024;
+    ALWAYS_IGNORED = Object.freeze([
+      "**/node_modules/**",
+      "**/.git/**",
+      "**/dist/**",
+      "**/build/**",
+      "**/.next/**",
+      "**/coverage/**",
+      "**/package-lock.json",
+      "**/pnpm-lock.yaml",
+      "**/yarn.lock"
+    ]);
+    UNTRUSTED_IGNORED = Object.freeze(ALWAYS_IGNORED.filter((p) => p !== "**/dist/**" && p !== "**/build/**"));
+    CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
+  }
+});
 
 // packages/core/dist/scorer.js
-var DEDUCTIONS = Object.freeze({
-  critical: { perFinding: 25, cap: 75 },
-  high: { perFinding: 12, cap: 48 },
-  medium: { perFinding: 5, cap: 20 },
-  low: { perFinding: 2, cap: 10 },
-  info: { perFinding: 0, cap: 0 }
-});
 function calculateScore(findings, failOn) {
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const finding of findings) {
@@ -19315,11 +19294,22 @@ function gradeFor(score, criticalCount) {
     return "C";
   return "D";
 }
+var DEDUCTIONS;
+var init_scorer = __esm({
+  "packages/core/dist/scorer.js"() {
+    "use strict";
+    init_types();
+    DEDUCTIONS = Object.freeze({
+      critical: { perFinding: 25, cap: 75 },
+      high: { perFinding: 12, cap: 48 },
+      medium: { perFinding: 5, cap: 20 },
+      low: { perFinding: 2, cap: 10 },
+      info: { perFinding: 0, cap: 0 }
+    });
+  }
+});
 
 // packages/core/dist/engine.js
-var isSeverity = (value) => typeof value === "string" && SEVERITIES.includes(value);
-var isCategory = (value) => typeof value === "string" && RULE_CATEGORIES.includes(value);
-var isStringArray = (value) => Array.isArray(value) && value.every((item) => typeof item === "string");
 function resolveConfig(partial = {}) {
   const defined = Object.fromEntries(Object.entries(partial).filter(([, value]) => value !== void 0));
   const merged = { ...DEFAULT_CONFIG, ...defined };
@@ -19347,16 +19337,16 @@ function errorMessage(error) {
 function isPromiseLike(value) {
   return typeof value === "object" && value !== null && typeof value.then === "function";
 }
-function ruleIdOf(rule) {
-  const id = rule?.id;
+function ruleIdOf(rule2) {
+  const id = rule2?.id;
   return typeof id === "string" && id.length > 0 ? id : "<unknown-rule>";
 }
-function isRuleSelected(rule, mode, config, presentTags) {
-  if (config.ignoreRules.includes(rule.id))
+function isRuleSelected(rule2, mode, config, presentTags) {
+  if (config.ignoreRules.includes(rule2.id))
     return false;
-  if (mode !== "all" && !rule.modes.includes(mode))
+  if (mode !== "all" && !rule2.modes.includes(mode))
     return false;
-  return rule.fileTags.some((tag) => presentTags.has(tag));
+  return rule2.fileTags.some((tag) => presentTags.has(tag));
 }
 function sanitizeMeta(meta) {
   if (typeof meta !== "object" || meta === null || Array.isArray(meta))
@@ -19364,8 +19354,7 @@ function sanitizeMeta(meta) {
   const entries = Object.entries(meta).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)).map(([key, value]) => [key, typeof value === "string" ? redactSnippet(value) : value]);
   return entries.length > 0 ? Object.freeze(Object.fromEntries(entries)) : void 0;
 }
-var asString = (value, fallback) => typeof value === "string" ? value : fallback;
-function normalizeFinding(raw, rule) {
+function normalizeFinding(raw, rule2) {
   if (typeof raw !== "object" || raw === null)
     return null;
   const f = raw;
@@ -19377,10 +19366,10 @@ function normalizeFinding(raw, rule) {
   const column = f["column"];
   const meta = sanitizeMeta(f["meta"]);
   return Object.freeze({
-    ruleId: rule.id,
-    title: redactSnippet(asString(f["title"], rule.title)),
-    severity: isSeverity(f["severity"]) ? f["severity"] : rule.severity,
-    category: isCategory(f["category"]) ? f["category"] : rule.category,
+    ruleId: rule2.id,
+    title: redactSnippet(asString(f["title"], rule2.title)),
+    severity: isSeverity(f["severity"]) ? f["severity"] : rule2.severity,
+    category: isCategory(f["category"]) ? f["category"] : rule2.category,
     file: f["file"].replace(/\\/g, "/").replace(/^\.\//, ""),
     line: Math.floor(line),
     ...typeof column === "number" && Number.isFinite(column) && column >= 1 ? { column: Math.floor(column) } : {},
@@ -19390,34 +19379,34 @@ function normalizeFinding(raw, rule) {
     ...meta ? { meta } : {}
   });
 }
-function runRule(rule, ctx, errors) {
+function runRule(rule2, ctx, errors) {
   let output;
   try {
-    output = rule.run(ctx);
+    output = rule2.run(ctx);
   } catch (error) {
-    errors.push({ ruleId: rule.id, message: errorMessage(error) });
+    errors.push({ ruleId: rule2.id, message: errorMessage(error) });
     return [];
   }
   if (isPromiseLike(output)) {
     Promise.resolve(output).catch(() => void 0);
-    errors.push({ ruleId: rule.id, message: "Rule returned a Promise; rules must be synchronous" });
+    errors.push({ ruleId: rule2.id, message: "Rule returned a Promise; rules must be synchronous" });
     return [];
   }
   if (!Array.isArray(output)) {
-    errors.push({ ruleId: rule.id, message: "Rule did not return an array of findings" });
+    errors.push({ ruleId: rule2.id, message: "Rule did not return an array of findings" });
     return [];
   }
   const findings = [];
   let dropped = 0;
   for (const raw of output) {
-    const finding = normalizeFinding(raw, rule);
+    const finding = normalizeFinding(raw, rule2);
     if (finding)
       findings.push(finding);
     else
       dropped++;
   }
   if (dropped > 0) {
-    errors.push({ ruleId: rule.id, message: `Dropped ${dropped} malformed finding(s) without a valid file and line` });
+    errors.push({ ruleId: rule2.id, message: `Dropped ${dropped} malformed finding(s) without a valid file and line` });
   }
   return findings;
 }
@@ -19434,7 +19423,9 @@ async function runScan(options) {
     throw new TypeError(`mode must be one of ${SCAN_MODES.join(", ")}; got ${String(mode)}`);
   }
   const config = resolveConfig(options.config);
-  const { files, gitTrackedFiles } = await walkWorkspace(options.rootDir, config);
+  const { files, gitTrackedFiles, oversizedFiles } = await walkWorkspace(options.rootDir, config, {
+    untrusted: options.untrusted === true
+  });
   const presentTags = /* @__PURE__ */ new Set();
   for (const file of files)
     for (const tag of file.tags)
@@ -19448,17 +19439,17 @@ async function runScan(options) {
   const errors = [];
   const seen = /* @__PURE__ */ new Set();
   const findings = [];
-  for (const rule of options.rules) {
+  for (const rule2 of options.rules) {
     let selected;
     try {
-      selected = isRuleSelected(rule, mode, config, presentTags);
+      selected = isRuleSelected(rule2, mode, config, presentTags);
     } catch (error) {
-      errors.push({ ruleId: ruleIdOf(rule), message: `Invalid rule definition: ${errorMessage(error)}` });
+      errors.push({ ruleId: ruleIdOf(rule2), message: `Invalid rule definition: ${errorMessage(error)}` });
       continue;
     }
     if (!selected)
       continue;
-    for (const finding of runRule(rule, ctx, errors)) {
+    for (const finding of runRule(rule2, ctx, errors)) {
       const key = `${finding.ruleId}::${finding.file}::${finding.line}`;
       if (seen.has(key))
         continue;
@@ -19478,12 +19469,42 @@ async function runScan(options) {
     grade,
     passed,
     findings,
-    errors
+    errors,
+    ...oversizedFiles.length > 0 ? { oversizedFiles } : {}
   };
 }
+var isSeverity, isCategory, isStringArray, asString;
+var init_engine = __esm({
+  "packages/core/dist/engine.js"() {
+    "use strict";
+    init_redactor();
+    init_scorer();
+    init_types();
+    init_version();
+    init_walker();
+    isSeverity = (value) => typeof value === "string" && SEVERITIES.includes(value);
+    isCategory = (value) => typeof value === "string" && RULE_CATEGORIES.includes(value);
+    isStringArray = (value) => Array.isArray(value) && value.every((item) => typeof item === "string");
+    asString = (value, fallback) => typeof value === "string" ? value : fallback;
+  }
+});
+
+// packages/core/dist/index.js
+var init_dist3 = __esm({
+  "packages/core/dist/index.js"() {
+    "use strict";
+    init_version();
+    init_types();
+    init_js_ast();
+    init_redactor();
+    init_walker();
+    init_classifier();
+    init_scorer();
+    init_engine();
+  }
+});
 
 // packages/rules/dist/utils/ast.js
-var SKIP_KEYS = /* @__PURE__ */ new Set(["type", "loc", "start", "end", "extra", "comments", "tokens", "errors"]);
 function isAstNode(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value) && typeof value.type === "string";
 }
@@ -19687,14 +19708,21 @@ function lineSnippet(file, line) {
   const raw = file.lines[line - 1] ?? "";
   return raw.trim();
 }
+var SKIP_KEYS;
+var init_ast = __esm({
+  "packages/rules/dist/utils/ast.js"() {
+    "use strict";
+    SKIP_KEYS = /* @__PURE__ */ new Set(["type", "loc", "start", "end", "extra", "comments", "tokens", "errors"]);
+  }
+});
 
 // packages/rules/dist/utils/findings.js
-function createFinding(rule, input) {
+function createFinding(rule2, input) {
   return {
-    ruleId: rule.id,
-    title: input.title ?? rule.title,
-    severity: input.severity ?? rule.severity,
-    category: input.category ?? rule.category,
+    ruleId: rule2.id,
+    title: input.title ?? rule2.title,
+    severity: input.severity ?? rule2.severity,
+    category: input.category ?? rule2.category,
     file: input.file,
     line: input.line,
     ...input.column !== void 0 ? { column: input.column } : {},
@@ -19704,122 +19732,29 @@ function createFinding(rule, input) {
     ...input.meta ? { meta: input.meta } : {}
   };
 }
+var init_findings = __esm({
+  "packages/rules/dist/utils/findings.js"() {
+    "use strict";
+  }
+});
 
 // packages/rules/dist/utils/paths.js
-var TEST_DIR_RE = /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs|e2e|cypress|fixtures)\//i;
-var ROOT_TEST_DIR_RE = /^test\//i;
-var TEST_FILE_RE = /\.(?:test|spec|e2e|stories)\.[cm]?[jt]sx?$/i;
-var PY_TEST_FILE_RE = /(?:^|\/)(?:test_[^/]*|[^/]*_test|conftest)\.py$/i;
 function isTestOrFixturePath(path) {
   const posix2 = path.replace(/\\/g, "/");
   return TEST_DIR_RE.test(posix2) || ROOT_TEST_DIR_RE.test(posix2) || TEST_FILE_RE.test(posix2) || PY_TEST_FILE_RE.test(posix2);
 }
+var TEST_DIR_RE, ROOT_TEST_DIR_RE, TEST_FILE_RE, PY_TEST_FILE_RE;
+var init_paths = __esm({
+  "packages/rules/dist/utils/paths.js"() {
+    "use strict";
+    TEST_DIR_RE = /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs|e2e|cypress|fixtures)\//i;
+    ROOT_TEST_DIR_RE = /^test\//i;
+    TEST_FILE_RE = /\.(?:test|spec|e2e|stories)\.[cm]?[jt]sx?$/i;
+    PY_TEST_FILE_RE = /(?:^|\/)(?:test_[^/]*|[^/]*_test|conftest)\.py$/i;
+  }
+});
 
 // packages/rules/dist/app/VD-APP-001-exposed-secrets.js
-var ENV_TEMPLATE_NAME_RE = /\.(?:example|sample|template|dist)(?:\.|$)/i;
-var CLIENT_PUBLIC_PREFIX_RE = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_|EXPO_PUBLIC_|NUXT_PUBLIC_|GATSBY_)/;
-var CLIENT_PUBLIC_PREFIXES_LABEL = "NEXT_PUBLIC_/VITE_/PUBLIC_/REACT_APP_/EXPO_PUBLIC_/NUXT_PUBLIC_/GATSBY_";
-var CLIENT_SENSITIVE_PART_RE = /(?:SECRET|SERVICE_?ROLE|SERVICE_?KEY|PRIVATE|PASSWORD|ADMIN_?(?:TOKEN|KEY)|MASTER_?KEY|DATABASE_?URL|DB_?URL|(?:OPENAI|ANTHROPIC|CLAUDE|GROQ|MISTRAL|COHERE|REPLICATE|GEMINI|DEEPSEEK|PERPLEXITY|TOGETHER|FIREWORKS|XAI|ELEVENLABS|RESEND|SENDGRID|TWILIO|POSTMARK|MAILGUN)_?(?:API_?)?(?:KEY|TOKEN))/i;
-var SENSITIVE_ASSIGN_KEY_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|AUTH_?KEY|SERVICE_?ROLE|DATABASE_?URL|CONNECTION_?STRING)/i;
-var BENIGN_ASSIGN_KEY_RE = /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|STORAGE_?KEY|LOOKUP_?KEY|ROUTE_?KEY|ROW_?KEY|OBJECT_?KEY|SEARCH_?KEY|IDEMPOTENCY_?KEY|DEDUPE_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
-var PLACEHOLDER_VALUE_RE = /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|not[_-]?(?:a[_-]?)?real|do[_-]?not[_-]?use|\.\.\.|<[^<>]*>)/i;
-var INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
-var PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_)/;
-var FIREBASE_NATIVE_CONFIG_RE = /^(?:google-services\.json|GoogleService-Info\.plist)$/;
-var FILE_PATH_KEY_RE = /[\\/]|\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|py|go|rs|sql|css|scss|html|txt|lock|sh)$/i;
-var REPEATED_CHAR_RE = /(.)\1{9,}/;
-var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-var URL_WITHOUT_CREDS_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@\s]+(?:\/[^\s]*)?$/;
-var FILE_PATH_RE = /^(?:\.{1,2}\/|\/|~\/)[\w./-]+$/;
-var ENV_REF_RE = /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\}|<[^<>]+>)$/;
-var MIN_ENTROPY_LEN = 20;
-var MIN_ENTROPY_BITS2 = 4.2;
-var HEX_SECRET_RE = /^[0-9a-f]{32,}$/i;
-var MIN_HEX_ENTROPY_BITS = 3;
-var LOCAL_DEV_HOST_RE = /@(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)/i;
-var BENIGN_KEY_LAST_WORDS = /* @__PURE__ */ new Set([
-  "CLASS",
-  "CLASSNAME",
-  "CLASSES",
-  "STYLE",
-  "STYLES",
-  "LABEL",
-  "TEXT",
-  "TITLE",
-  "PLACEHOLDER",
-  "MESSAGE",
-  "MSG",
-  "ICON",
-  "COLOR",
-  "COLOUR",
-  "HEADER",
-  "FIELD",
-  "PARAM",
-  "NAME",
-  "ID",
-  "TYPE",
-  "LENGTH",
-  "COUNT",
-  "EXPIRY",
-  "EXPIRES",
-  "TTL",
-  "ENDPOINT",
-  "URI",
-  "URL",
-  "PATH",
-  "FILE",
-  "ENV",
-  "VAR",
-  "PREFIX",
-  "REGEX",
-  "PATTERN",
-  "SELECTOR",
-  "HASH",
-  "DIGEST",
-  "CHECKSUM",
-  "SHA",
-  "VERSION",
-  "FORMAT",
-  "MODE",
-  "PROVIDER",
-  "STORAGE",
-  "COOKIE",
-  "ROUTE",
-  "EVENT",
-  "STATUS",
-  "ERROR",
-  "HINT",
-  "DESCRIPTION",
-  "LINK",
-  "HREF",
-  "SCHEMA",
-  "INPUT",
-  "BUTTON"
-]);
-var JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-var FIREBASE_CONFIG_SIBLING_KEYS = /* @__PURE__ */ new Set([
-  "authDomain",
-  "projectId",
-  "messagingSenderId",
-  "appId",
-  "storageBucket"
-]);
-var GOOGLE_API_KEY_LABEL = "Google API key";
-var GOOGLE_BROWSER_KEY_RE = /^AIza[0-9A-Za-z_-]{35}$/;
-var HIGH_CONFIDENCE_PATTERNS = [
-  { label: "OpenAI / Anthropic API key", re: /(?<![A-Za-z0-9])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,}/g },
-  { label: "Provider secret key", re: /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/g },
-  { label: "Stripe live key", re: /(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9_]{8,}/g },
-  { label: "Stripe webhook secret", re: /(?<![A-Za-z0-9])whsec_[A-Za-z0-9_]{16,}/g },
-  { label: "GitHub token", re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g },
-  { label: "GitLab token", re: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}/g },
-  { label: "AWS access key ID", re: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/g },
-  { label: "Slack token", re: /(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{8,}/g },
-  { label: GOOGLE_API_KEY_LABEL, re: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g },
-  { label: "Package / AI provider token", re: /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|sb_secret_[A-Za-z0-9_-]{16,})/g },
-  { label: "SendGrid API key", re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
-  { label: "Private key block", re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g }
-];
 function basenameOf(path) {
   const cut = path.lastIndexOf("/");
   return cut === -1 ? path : path.slice(cut + 1);
@@ -19828,13 +19763,17 @@ function isPlaceholder(value) {
   const trimmed = value.trim();
   if (trimmed.length === 0)
     return true;
+  if ([...DOCUMENTED_EXAMPLE_SECRETS].some((example) => trimmed.includes(example)))
+    return true;
   if (ENV_REF_RE.test(trimmed) || INTERPOLATION_RE.test(trimmed))
     return true;
   if (PLACEHOLDER_VALUE_RE.test(trimmed))
     return true;
   if (REPEATED_CHAR_RE.test(trimmed))
     return true;
-  return hasSequentialRun(trimmed, 6);
+  if (/^[a-z]{2}_live_[a-z]+(?:_[a-z]+)+$/.test(trimmed))
+    return true;
+  return hasSequentialRun(trimmed, 6) || hasSequentialRun(trimmed.replace(/[^A-Za-z]/g, ""), 9);
 }
 function hasSequentialRun(value, minRun) {
   const lower = value.toLowerCase();
@@ -19911,6 +19850,12 @@ function isHighEntropySecret(value) {
     return false;
   if (/\s/.test(trimmed))
     return false;
+  if (new RegExp("(?![A-Za-z])\\p{L}", "u").test(trimmed))
+    return false;
+  if (/^0x[0-9a-f]{40}$/i.test(trimmed))
+    return false;
+  if (/[A-Za-z_]\([^)]*[.,`][^)]*\)/.test(trimmed))
+    return false;
   if (isPlaceholder(trimmed))
     return false;
   if (UUID_RE.test(trimmed) || URL_WITHOUT_CREDS_RE.test(trimmed) || FILE_PATH_RE.test(trimmed))
@@ -19929,6 +19874,8 @@ function isHighEntropySecret(value) {
 }
 function isSensitiveAssignKey(key) {
   if (!SENSITIVE_ASSIGN_KEY_RE.test(key) || FILE_PATH_KEY_RE.test(key))
+    return false;
+  if (ANALYTICS_KEY_NAME_RE.test(key))
     return false;
   if (BENIGN_ASSIGN_KEY_RE.test(key) && !/(?:SECRET|SERVICE_?ROLE|PRIVATE_?KEY)/i.test(key)) {
     return false;
@@ -19963,7 +19910,6 @@ function extractFallbackStringLiterals(node) {
   }
   return out;
 }
-var MIN_REAL_PEM_BODY = 200;
 function matchesHighConfidencePattern(value) {
   if (value.includes("eyJ")) {
     JWT_RE.lastIndex = 0;
@@ -20210,46 +20156,169 @@ function scanJsTsFile(file, out) {
     }
   });
 }
-var vdApp001ExposedSecrets = {
-  id: "VD-APP-001",
-  title: "Exposed secrets, tracked .env files, or client-exposed sensitive env vars",
-  severity: "critical",
-  category: "secrets",
-  modes: ["app"],
-  fileTags: ["env", "js-ts", "config"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      const base = basenameOf(file.path);
-      if (file.tags.has("env") && ctx.gitTrackedFiles.has(file.path) && !ENV_TEMPLATE_NAME_RE.test(base)) {
-        findings.push(createFinding(vdApp001ExposedSecrets, {
-          file: file.path,
-          line: 1,
-          snippet: lineSnippet(file, 1) || file.path,
-          why: `Environment file "${file.path}" is tracked in Git and can leak runtime secrets into repository history.`,
-          remediation: `Run "git rm --cached ${file.path}", add it to .gitignore, and rotate any secrets that were committed.`
-        }));
+var ENV_TEMPLATE_NAME_RE, CLIENT_PUBLIC_PREFIX_RE, CLIENT_PUBLIC_PREFIXES_LABEL, CLIENT_SENSITIVE_PART_RE, SENSITIVE_ASSIGN_KEY_RE, BENIGN_ASSIGN_KEY_RE, PLACEHOLDER_VALUE_RE, INTERPOLATION_RE, PUBLISHABLE_KEY_VALUE_RE, ANALYTICS_KEY_NAME_RE, SECRET_SCANNER_CONFIG_RE, FIREBASE_NATIVE_CONFIG_RE, FILE_PATH_KEY_RE, REPEATED_CHAR_RE, UUID_RE, URL_WITHOUT_CREDS_RE, FILE_PATH_RE, ENV_REF_RE, MIN_ENTROPY_LEN, MIN_ENTROPY_BITS2, HEX_SECRET_RE, MIN_HEX_ENTROPY_BITS, LOCAL_DEV_HOST_RE, BENIGN_KEY_LAST_WORDS, JWT_RE, FIREBASE_CONFIG_SIBLING_KEYS, GOOGLE_API_KEY_LABEL, GOOGLE_BROWSER_KEY_RE, HIGH_CONFIDENCE_PATTERNS, DOCUMENTED_EXAMPLE_SECRETS, MIN_REAL_PEM_BODY, vdApp001ExposedSecrets;
+var init_VD_APP_001_exposed_secrets = __esm({
+  "packages/rules/dist/app/VD-APP-001-exposed-secrets.js"() {
+    "use strict";
+    init_dist3();
+    init_ast();
+    init_findings();
+    init_paths();
+    ENV_TEMPLATE_NAME_RE = /\.(?:example|sample|template|dist)(?:\.|$)/i;
+    CLIENT_PUBLIC_PREFIX_RE = /^(?:NEXT_PUBLIC_|VITE_|PUBLIC_|REACT_APP_|EXPO_PUBLIC_|NUXT_PUBLIC_|GATSBY_)/;
+    CLIENT_PUBLIC_PREFIXES_LABEL = "NEXT_PUBLIC_/VITE_/PUBLIC_/REACT_APP_/EXPO_PUBLIC_/NUXT_PUBLIC_/GATSBY_";
+    CLIENT_SENSITIVE_PART_RE = /(?:SECRET|SERVICE_?ROLE|SERVICE_?KEY|PRIVATE|PASSWORD|ADMIN_?(?:TOKEN|KEY)|MASTER_?KEY|DATABASE_?URL|DB_?URL|(?:OPENAI|ANTHROPIC|CLAUDE|GROQ|MISTRAL|COHERE|REPLICATE|GEMINI|DEEPSEEK|PERPLEXITY|TOGETHER|FIREWORKS|XAI|ELEVENLABS|RESEND|SENDGRID|TWILIO|POSTMARK|MAILGUN)_?(?:API_?)?(?:KEY|TOKEN))/i;
+    SENSITIVE_ASSIGN_KEY_RE = /(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SIGNING_?KEY|ENCRYPTION_?KEY|MASTER_?KEY|AUTH_?KEY|SERVICE_?ROLE|DATABASE_?URL|CONNECTION_?STRING)/i;
+    BENIGN_ASSIGN_KEY_RE = /(?:ANON_?KEY|PUBLISHABLE_?KEY|PUBLIC_?KEY|PRIMARY_?KEY|FOREIGN_?KEY|CACHE_?KEY|QUERY_?KEY|HASH_?KEY|SORT_?KEY|PARTITION_?KEY|I18N_?KEY|LOCALE_?KEY|TRANSLATION_?KEY|STORAGE_?KEY|LOOKUP_?KEY|ROUTE_?KEY|ROW_?KEY|OBJECT_?KEY|SEARCH_?KEY|IDEMPOTENCY_?KEY|DEDUPE_?KEY|KEY_?PATH|KEY_?FILE|TOKEN_?LENGTH|TOKEN_?EXPIRY|TOKENIZER)/i;
+    PLACEHOLDER_VALUE_RE = /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|not[_-]?(?:a[_-]?)?real|do[_-]?not[_-]?use|\.\.\.|<[^<>]*>)/i;
+    INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
+    PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_|phc_)/;
+    ANALYTICS_KEY_NAME_RE = /(?:^|_)(?:AMPLITUDE|SEGMENT|MIXPANEL|HEAP|LOGROCKET|DATADOG_?RUM|RUDDERSTACK)_?(?:(?:PUBLIC_?)?API_?KEY|WRITE_?KEY|PROJECT_?(?:API_?)?KEY|PROJECT_?TOKEN|CLIENT_?TOKEN|TOKEN)$/i;
+    SECRET_SCANNER_CONFIG_RE = /(?:^|\/)(?:\.?gitleaks(?:\.toml|rc)?|\.secrets\.baseline|\.trufflehog\.ya?ml|trufflehog\.ya?ml|\.secretlintrc(?:\.json)?|\.talismanrc|detect-secrets\.ya?ml)$/i;
+    FIREBASE_NATIVE_CONFIG_RE = /^(?:google-services\.json|GoogleService-Info\.plist)$/;
+    FILE_PATH_KEY_RE = /[\\/]|\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|py|go|rs|sql|css|scss|html|txt|lock|sh)$/i;
+    REPEATED_CHAR_RE = /(.)\1{9,}/;
+    UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    URL_WITHOUT_CREDS_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/@\s]+(?:\/[^\s]*)?$/;
+    FILE_PATH_RE = /^(?:\.{1,2}\/|\/|~\/)[\w./-]+$/;
+    ENV_REF_RE = /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\}|<[^<>]+>)$/;
+    MIN_ENTROPY_LEN = 20;
+    MIN_ENTROPY_BITS2 = 4.2;
+    HEX_SECRET_RE = /^[0-9a-f]{32,}$/i;
+    MIN_HEX_ENTROPY_BITS = 3;
+    LOCAL_DEV_HOST_RE = /@(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)/i;
+    BENIGN_KEY_LAST_WORDS = /* @__PURE__ */ new Set([
+      "CLASS",
+      "CLASSNAME",
+      "CLASSES",
+      "STYLE",
+      "STYLES",
+      "LABEL",
+      "TEXT",
+      "TITLE",
+      "PLACEHOLDER",
+      "MESSAGE",
+      "MSG",
+      "ICON",
+      "COLOR",
+      "COLOUR",
+      "HEADER",
+      "FIELD",
+      "PARAM",
+      "NAME",
+      "ID",
+      "TYPE",
+      "LENGTH",
+      "COUNT",
+      "EXPIRY",
+      "EXPIRES",
+      "TTL",
+      "ENDPOINT",
+      "URI",
+      "URL",
+      "PATH",
+      "FILE",
+      "ENV",
+      "VAR",
+      "PREFIX",
+      "REGEX",
+      "PATTERN",
+      "SELECTOR",
+      "HASH",
+      "DIGEST",
+      "CHECKSUM",
+      "SHA",
+      "VERSION",
+      "FORMAT",
+      "MODE",
+      "PROVIDER",
+      "STORAGE",
+      "COOKIE",
+      "ROUTE",
+      "EVENT",
+      "STATUS",
+      "ERROR",
+      "HINT",
+      "DESCRIPTION",
+      "LINK",
+      "HREF",
+      "SCHEMA",
+      "INPUT",
+      "BUTTON"
+    ]);
+    JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+    FIREBASE_CONFIG_SIBLING_KEYS = /* @__PURE__ */ new Set([
+      "authDomain",
+      "projectId",
+      "messagingSenderId",
+      "appId",
+      "storageBucket"
+    ]);
+    GOOGLE_API_KEY_LABEL = "Google API key";
+    GOOGLE_BROWSER_KEY_RE = /^AIza[0-9A-Za-z_-]{35}$/;
+    HIGH_CONFIDENCE_PATTERNS = [
+      { label: "OpenAI / Anthropic API key", re: /(?<![A-Za-z0-9])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,}/g },
+      { label: "Provider secret key", re: /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/g },
+      { label: "Stripe live key", re: /(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9_]{8,}/g },
+      { label: "Stripe webhook secret", re: /(?<![A-Za-z0-9])whsec_[A-Za-z0-9_]{16,}/g },
+      { label: "GitHub token", re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g },
+      { label: "GitLab token", re: /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{16,}/g },
+      { label: "AWS access key ID", re: /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])/g },
+      { label: "Slack token", re: /(?<![A-Za-z0-9])(?:xox[baprs]|xapp)-[A-Za-z0-9-]{8,}/g },
+      { label: GOOGLE_API_KEY_LABEL, re: /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g },
+      { label: "Package / AI provider token", re: /(?<![A-Za-z0-9])(?:npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|sb_secret_[A-Za-z0-9_-]{16,})/g },
+      { label: "SendGrid API key", re: /(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
+      { label: "Private key block", re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g }
+    ];
+    DOCUMENTED_EXAMPLE_SECRETS = /* @__PURE__ */ new Set([
+      ["whsec", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join("_"),
+      // Standard Webhooks specification example
+      "AKIAIOSFODNN7EXAMPLE",
+      // AWS docs
+      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      // AWS docs
+      ["sk", "test", "4eC39HqLyjWDarjtT1zdp7dc"].join("_"),
+      // Stripe docs (split so secret scanners skip this file)
+      ["pk", "test", "TYooMQauvdEDq54NiTphI7jx"].join("_")
+      // Stripe docs
+    ]);
+    MIN_REAL_PEM_BODY = 200;
+    vdApp001ExposedSecrets = {
+      id: "VD-APP-001",
+      title: "Exposed secrets, tracked .env files, or client-exposed sensitive env vars",
+      severity: "critical",
+      category: "secrets",
+      modes: ["app"],
+      fileTags: ["env", "js-ts", "config"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (SECRET_SCANNER_CONFIG_RE.test(file.path))
+            continue;
+          const base = basenameOf(file.path);
+          if (file.tags.has("env") && ctx.gitTrackedFiles.has(file.path) && !ENV_TEMPLATE_NAME_RE.test(base)) {
+            findings.push(createFinding(vdApp001ExposedSecrets, {
+              file: file.path,
+              line: 1,
+              snippet: lineSnippet(file, 1) || file.path,
+              why: `Environment file "${file.path}" is tracked in Git and can leak runtime secrets into repository history.`,
+              remediation: `Run "git rm --cached ${file.path}", add it to .gitignore, and rotate any secrets that were committed.`
+            }));
+          }
+          if (file.tags.has("js-ts")) {
+            scanJsTsFile(file, findings);
+          } else {
+            const localOnlyEnv = file.tags.has("env") && ctx.gitTrackedFiles.size > 0 && !ctx.gitTrackedFiles.has(file.path);
+            scanEnvOrConfigFile(file, findings, localOnlyEnv);
+          }
+        }
+        return findings;
       }
-      if (file.tags.has("js-ts")) {
-        scanJsTsFile(file, findings);
-      } else {
-        const localOnlyEnv = file.tags.has("env") && ctx.gitTrackedFiles.size > 0 && !ctx.gitTrackedFiles.has(file.path);
-        scanEnvOrConfigFile(file, findings, localOnlyEnv);
-      }
-    }
-    return findings;
+    };
   }
-};
+});
 
 // packages/rules/dist/app/VD-APP-002-supabase-rls.js
-var CREATE_TABLE_RE = /^CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)/i;
-var DROP_TABLE_RE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?$/i;
-var EXPOSED_SCHEMA = "public";
-var SUPABASE_SQL_SIGNAL_RE = /\bauth\.(?:uid|jwt|role|users)\b|\b(?:TO|FROM)\s+(?:anon|authenticated|service_role)\b|\bstorage\.(?:objects|buckets)\b|\bsupabase_realtime\b/i;
-var SUPABASE_PROJECT_SIGNAL_RE = /@supabase\/|\bSUPABASE_(?:URL|ANON_KEY|SERVICE_ROLE)|\.supabase\.co\b/;
-var SENSITIVE_TABLE_RE = /(?:^|_)(?:users?|accounts?|customers?|invoices?|payments?|orders?|billing|subscriptions?|transactions?|secrets?|tokens?|api_keys?|credentials?|sessions?|private|admins?|audit_logs?|emails?|addresses|phone_numbers?|medical|health_records?|bank_accounts?|cards?|payouts?|messages?)(?:_|$)/i;
-var ALTER_RLS_RE = /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b/i;
-var CREATE_POLICY_RE = /^CREATE\s+POLICY\s+((?:"[^"]+"|[A-Za-z_][\w$]*))\s+ON\s+((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)\b([\s\S]*)$/i;
 function stripSqlCommentsPreservingLines(sql) {
   const chars = Array.from(sql);
   const out = [];
@@ -20493,85 +20562,6 @@ function inspectPermissivePolicy(file, stmt, out) {
     remediation: 'Scope the policy to row ownership, e.g. "USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id)", and grant writes to authenticated users only.'
   }));
 }
-var vdApp002SupabaseRls = {
-  id: "VD-APP-002",
-  title: "Missing Supabase Row Level Security (RLS) or overly permissive write policy",
-  severity: "critical",
-  category: "auth-rls",
-  modes: ["app"],
-  fileTags: ["sql"],
-  run(ctx) {
-    const findings = [];
-    const sqlFiles = ctx.files.filter((f) => f.tags.has("sql") && !isTestOrFixturePath(f.path)).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    if (sqlFiles.length === 0 || !isSupabaseProject(ctx.files, sqlFiles))
-      return findings;
-    const createdTables = /* @__PURE__ */ new Map();
-    const rlsStates = /* @__PURE__ */ new Map();
-    for (const file of sqlFiles) {
-      for (const stmt of splitSqlStatements(file.content)) {
-        const createMatch = CREATE_TABLE_RE.exec(stmt.text);
-        if (createMatch) {
-          const rawIdent = (createMatch[1] ?? "").replace(/\s+/g, "");
-          const normalizedName = normalizeTableIdent(rawIdent);
-          if (schemaOf(normalizedName) === EXPOSED_SCHEMA && !createdTables.has(normalizedName)) {
-            createdTables.set(normalizedName, {
-              displayName: rawIdent.replace(/"/g, ""),
-              normalizedName,
-              file: file.path,
-              line: stmt.line,
-              snippet: lineSnippet(file, stmt.line)
-            });
-          }
-          continue;
-        }
-        const dropMatch = DROP_TABLE_RE.exec(stmt.text);
-        if (dropMatch) {
-          for (const ident of (dropMatch[1] ?? "").split(",")) {
-            const normalized = normalizeTableIdent(ident.replace(/\s+/g, ""));
-            createdTables.delete(normalized);
-            rlsStates.delete(normalized);
-          }
-          continue;
-        }
-        const alterMatch = ALTER_RLS_RE.exec(stmt.text);
-        if (alterMatch) {
-          const rawIdent = (alterMatch[1] ?? "").replace(/\s+/g, "");
-          rlsStates.set(normalizeTableIdent(rawIdent), {
-            enabled: (alterMatch[2] ?? "").toUpperCase() === "ENABLE",
-            displayName: rawIdent.replace(/"/g, ""),
-            file: file.path,
-            line: stmt.line,
-            snippet: lineSnippet(file, stmt.line)
-          });
-          continue;
-        }
-        inspectPermissivePolicy(file, stmt, findings);
-      }
-    }
-    for (const table of createdTables.values()) {
-      const state = rlsStates.get(table.normalizedName);
-      if (state?.enabled)
-        continue;
-      if (state) {
-        findings.push(disabledRlsFinding(state));
-      } else {
-        findings.push(createFinding(vdApp002SupabaseRls, {
-          file: table.file,
-          line: table.line,
-          snippet: table.snippet,
-          why: `Table "${table.displayName}" is created without an accompanying "ENABLE ROW LEVEL SECURITY" statement.`,
-          remediation: `Add "ALTER TABLE ${table.displayName} ENABLE ROW LEVEL SECURITY;" and create restrictive policies for each allowed role and operation.`
-        }));
-      }
-    }
-    for (const [name, state] of rlsStates) {
-      if (!state.enabled && !createdTables.has(name) && schemaOf(name) === EXPOSED_SCHEMA) {
-        findings.push(disabledRlsFinding(state));
-      }
-    }
-    return findings;
-  }
-};
 function disabledRlsFinding(state) {
   return createFinding(vdApp002SupabaseRls, {
     file: state.file,
@@ -20581,36 +20571,370 @@ function disabledRlsFinding(state) {
     remediation: `Enable Row Level Security with "ALTER TABLE ${state.displayName} ENABLE ROW LEVEL SECURITY;" and define explicit least-privilege policies.`
   });
 }
+var CREATE_TABLE_RE, DROP_TABLE_RE, EXPOSED_SCHEMA, SUPABASE_SQL_SIGNAL_RE, SUPABASE_PROJECT_SIGNAL_RE, SENSITIVE_TABLE_RE, ALTER_RLS_RE, CREATE_POLICY_RE, vdApp002SupabaseRls;
+var init_VD_APP_002_supabase_rls = __esm({
+  "packages/rules/dist/app/VD-APP-002-supabase-rls.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    CREATE_TABLE_RE = /^CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)/i;
+    DROP_TABLE_RE = /^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([\s\S]+?)(?:\s+(?:CASCADE|RESTRICT))?$/i;
+    EXPOSED_SCHEMA = "public";
+    SUPABASE_SQL_SIGNAL_RE = /\bauth\.(?:uid|jwt|role|users)\b|\b(?:TO|FROM)\s+(?:anon|authenticated|service_role)\b|\bstorage\.(?:objects|buckets)\b|\bsupabase_realtime\b/i;
+    SUPABASE_PROJECT_SIGNAL_RE = /@supabase\/|\bSUPABASE_(?:URL|ANON_KEY|SERVICE_ROLE)|\.supabase\.co\b/;
+    SENSITIVE_TABLE_RE = /(?:^|_)(?:users?|accounts?|customers?|invoices?|payments?|orders?|billing|subscriptions?|transactions?|secrets?|tokens?|api_keys?|credentials?|sessions?|private|admins?|audit_logs?|emails?|addresses|phone_numbers?|medical|health_records?|bank_accounts?|cards?|payouts?|messages?)(?:_|$)/i;
+    ALTER_RLS_RE = /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b/i;
+    CREATE_POLICY_RE = /^CREATE\s+POLICY\s+((?:"[^"]+"|[A-Za-z_][\w$]*))\s+ON\s+((?:"[^"]+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))?)\b([\s\S]*)$/i;
+    vdApp002SupabaseRls = {
+      id: "VD-APP-002",
+      title: "Missing Supabase Row Level Security (RLS) or overly permissive write policy",
+      severity: "critical",
+      category: "auth-rls",
+      modes: ["app"],
+      fileTags: ["sql"],
+      run(ctx) {
+        const findings = [];
+        const sqlFiles = ctx.files.filter((f) => f.tags.has("sql") && !isTestOrFixturePath(f.path)).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+        if (sqlFiles.length === 0 || !isSupabaseProject(ctx.files, sqlFiles))
+          return findings;
+        const createdTables = /* @__PURE__ */ new Map();
+        const rlsStates = /* @__PURE__ */ new Map();
+        for (const file of sqlFiles) {
+          for (const stmt of splitSqlStatements(file.content)) {
+            const createMatch = CREATE_TABLE_RE.exec(stmt.text);
+            if (createMatch) {
+              const rawIdent = (createMatch[1] ?? "").replace(/\s+/g, "");
+              const normalizedName = normalizeTableIdent(rawIdent);
+              if (schemaOf(normalizedName) === EXPOSED_SCHEMA && !createdTables.has(normalizedName)) {
+                createdTables.set(normalizedName, {
+                  displayName: rawIdent.replace(/"/g, ""),
+                  normalizedName,
+                  file: file.path,
+                  line: stmt.line,
+                  snippet: lineSnippet(file, stmt.line)
+                });
+              }
+              continue;
+            }
+            const dropMatch = DROP_TABLE_RE.exec(stmt.text);
+            if (dropMatch) {
+              for (const ident of (dropMatch[1] ?? "").split(",")) {
+                const normalized = normalizeTableIdent(ident.replace(/\s+/g, ""));
+                createdTables.delete(normalized);
+                rlsStates.delete(normalized);
+              }
+              continue;
+            }
+            const alterMatch = ALTER_RLS_RE.exec(stmt.text);
+            if (alterMatch) {
+              const rawIdent = (alterMatch[1] ?? "").replace(/\s+/g, "");
+              rlsStates.set(normalizeTableIdent(rawIdent), {
+                enabled: (alterMatch[2] ?? "").toUpperCase() === "ENABLE",
+                displayName: rawIdent.replace(/"/g, ""),
+                file: file.path,
+                line: stmt.line,
+                snippet: lineSnippet(file, stmt.line)
+              });
+              continue;
+            }
+            inspectPermissivePolicy(file, stmt, findings);
+          }
+        }
+        for (const table of createdTables.values()) {
+          const state = rlsStates.get(table.normalizedName);
+          if (state?.enabled)
+            continue;
+          if (state) {
+            findings.push(disabledRlsFinding(state));
+          } else {
+            findings.push(createFinding(vdApp002SupabaseRls, {
+              file: table.file,
+              line: table.line,
+              snippet: table.snippet,
+              why: `Table "${table.displayName}" is created without an accompanying "ENABLE ROW LEVEL SECURITY" statement.`,
+              remediation: `Add "ALTER TABLE ${table.displayName} ENABLE ROW LEVEL SECURITY;" and create restrictive policies for each allowed role and operation.`
+            }));
+          }
+        }
+        for (const [name, state] of rlsStates) {
+          if (!state.enabled && !createdTables.has(name) && schemaOf(name) === EXPOSED_SCHEMA) {
+            findings.push(disabledRlsFinding(state));
+          }
+        }
+        return findings;
+      }
+    };
+  }
+});
+
+// packages/rules/dist/app/python-routes.js
+function isPublicRoute(route) {
+  const segments = route.split("/").filter((s) => s.length > 0);
+  let i = 0;
+  if (segments[i]?.toLowerCase() === "api")
+    i += 1;
+  if (/^v\d+$/i.test(segments[i] ?? ""))
+    i += 1;
+  const first = segments[i]?.toLowerCase();
+  return first !== void 0 && PUBLIC_SEGMENTS.has(first);
+}
+function isSignupRoute(method, route, text) {
+  if (method !== "POST")
+    return false;
+  const last = route.split("/").filter(Boolean).at(-1)?.toLowerCase() ?? "";
+  return /^(?:users?|accounts?|members?|customers?)$/.test(last) && /\bpassword\b/i.test(text);
+}
+function indentOf(line) {
+  const match = /^[ \t]*/.exec(line);
+  return match ? match[0].replace(/\t/g, "    ").length : 0;
+}
+function stripComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\")
+        i += 1;
+      else if (ch === quote)
+        quote = null;
+    } else if (ch === '"' || ch === "'")
+      quote = ch;
+    else if (ch === "#")
+      return line.slice(0, i);
+  }
+  return line;
+}
+function hasWrite(body) {
+  return body.some((raw) => {
+    const line = stripComment(raw);
+    return WRITE_SIGNAL_RES.some((re, idx) => {
+      if (!re.test(line))
+        return false;
+      if (/\bstripe\.(?:checkout\.Session|PaymentIntent|SetupIntent)\.create\(/.test(line))
+        return false;
+      if (idx === 1)
+        return SQL_WRITE_RE.test(line) || !SQL_READ_RE.test(line);
+      return true;
+    });
+  });
+}
+function protectedReceivers(content) {
+  const out = /* @__PURE__ */ new Set();
+  const re = /^([A-Za-z_]\w*)\s*=\s*(?:fastapi\.)?(?:FastAPI|APIRouter)\(([\s\S]{0,600}?)\)\s*$/gm;
+  for (let m = re.exec(content); m; m = re.exec(content)) {
+    const args = m[2] ?? "";
+    if (/dependencies\s*=/.test(args) && AUTH_SIGNAL_RE.test(args))
+      out.add(m[1] ?? "");
+  }
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^@([A-Za-z_]\w*)\.before_(?:app_)?request\b/.exec((lines[i] ?? "").trim());
+    if (!m)
+      continue;
+    const body = functionBody(lines, i);
+    if (body && AUTH_SIGNAL_RE.test(body.text))
+      out.add(m[1] ?? "");
+  }
+  return out;
+}
+function functionBody(lines, start) {
+  let i = start;
+  while (i < lines.length && !/^\s*(?:async\s+)?def\s/.test(lines[i] ?? "")) {
+    i += 1;
+    if (i - start > 40)
+      return null;
+  }
+  if (i >= lines.length)
+    return null;
+  const defLine = i;
+  const defIndent = indentOf(lines[i] ?? "");
+  let header = i;
+  while (header < lines.length && !/:\s*(?:#.*)?$/.test(stripComment(lines[header] ?? "").trimEnd() + "")) {
+    header += 1;
+    if (header - i > 30)
+      break;
+  }
+  const body = [];
+  for (let j = header + 1; j < lines.length; j += 1) {
+    const line = lines[j] ?? "";
+    if (line.trim().length === 0) {
+      body.push(line);
+      continue;
+    }
+    if (indentOf(line) <= defIndent)
+      break;
+    body.push(line);
+  }
+  return { defLine, text: lines.slice(start, header + 1).join("\n") + "\n" + body.join("\n"), body };
+}
+function decoratorText(lines, start) {
+  let text = (lines[start] ?? "").trim();
+  let depth = 0;
+  for (const ch of text)
+    depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+  let i = start + 1;
+  while (depth > 0 && i < lines.length && i - start < 20) {
+    const next = (lines[i] ?? "").trim();
+    text += ` ${next}`;
+    for (const ch of next)
+      depth += ch === "(" ? 1 : ch === ")" ? -1 : 0;
+    i += 1;
+  }
+  return text;
+}
+function hasExternalPythonRouterAuth(files) {
+  return files.some((f) => f.tags.has("python") && /include_router\([^)]*dependencies\s*=/.test(f.content) && /include_router\([\s\S]{0,300}?(?:auth|user|token|verify|key)/i.test(f.content));
+}
+function hasGlobalNinjaAuth(files) {
+  return files.some((f) => f.tags.has("python") && /\bNinjaAPI\([^)]{0,400}?\bauth\s*=\s*(?!None\b)/.test(f.content));
+}
+function usesNinjaRouter(file) {
+  return /^\s*from\s+ninja(?:\.\w+)*\s+import\b[^\n]*\bRouter\b/m.test(file.content);
+}
+function analyzePythonRoutes(file, externalRouterAuth) {
+  if (!/@[\w.]+\.(?:post|put|patch|delete|route|api_route)\(/i.test(file.content))
+    return [];
+  const lines = file.lines;
+  const guarded = protectedReceivers(file.content);
+  const findings = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (!trimmed.startsWith("@"))
+      continue;
+    if (i > 0 && (lines[i - 1] ?? "").trim().startsWith("@"))
+      continue;
+    const slice = functionBody(lines, i);
+    if (!slice)
+      continue;
+    const decorators = [];
+    for (let d = i; d < slice.defLine; d += 1) {
+      if ((lines[d] ?? "").trim().startsWith("@"))
+        decorators.push(decoratorText(lines, d));
+    }
+    let method = null;
+    let route = "";
+    let receiver = "";
+    for (const dec of decorators) {
+      const short = SHORTCUT_DECORATOR_RE.exec(dec);
+      if (short) {
+        receiver = short[1] ?? "";
+        method = (short[2] ?? "").toUpperCase();
+        route = short[3] ?? "";
+        break;
+      }
+      const generic = ROUTE_DECORATOR_RE.exec(dec);
+      if (generic) {
+        const methods = /methods\s*=\s*[[(]([^\])]*)[\])]/i.exec(generic[3] ?? "");
+        const listed = methods ? [...(methods[1] ?? "").matchAll(/["'](\w+)["']/g)].map((m) => (m[1] ?? "").toUpperCase()) : [];
+        const mutation = listed.find((m) => MUTATIONS.has(m));
+        if (mutation) {
+          receiver = generic[1] ?? "";
+          method = mutation;
+          route = generic[2] ?? "";
+          break;
+        }
+      }
+    }
+    if (!method || !MUTATIONS.has(method))
+      continue;
+    if (guarded.has(receiver.split(".")[0] ?? receiver))
+      continue;
+    if (isPublicRoute(route))
+      continue;
+    if (isSignupRoute(method, route, slice.text))
+      continue;
+    if (AUTH_SIGNAL_RE.test(slice.text))
+      continue;
+    if (!hasWrite(slice.body))
+      continue;
+    findings.push({
+      line: i + 1,
+      method,
+      route,
+      externalAuth: externalRouterAuth ? "Routers are included with auth dependencies elsewhere; confirm one covers this route." : null
+    });
+    i = slice.defLine;
+  }
+  return findings;
+}
+var MUTATIONS, SHORTCUT_DECORATOR_RE, ROUTE_DECORATOR_RE, AUTH_SIGNAL_RE, WRITE_SIGNAL_RES, SQL_WRITE_RE, SQL_READ_RE, PUBLIC_SEGMENTS;
+var init_python_routes = __esm({
+  "packages/rules/dist/app/python-routes.js"() {
+    "use strict";
+    MUTATIONS = /* @__PURE__ */ new Set(["POST", "PUT", "PATCH", "DELETE"]);
+    SHORTCUT_DECORATOR_RE = /^@([A-Za-z_][\w.]*)\.(post|put|patch|delete)\(\s*(?:path\s*=\s*)?[rbuf]?["']([^"']*)["']/i;
+    ROUTE_DECORATOR_RE = /^@([A-Za-z_][\w.]*)\.(?:route|api_route)\(\s*[rbuf]?["']([^"']*)["']([\s\S]*)$/i;
+    AUTH_SIGNAL_RE = new RegExp([
+      String.raw`@\w*(?:login|jwt|token|auth|permission|roles?|admin|session|key)_required\b`,
+      String.raw`@(?:requires?_auth|authenticated|protected|auth\.login_required|require_api_key)\b`,
+      String.raw`\bDepends\(\s*[\w.]*(?:auth|user|token|current|verify|session|api_?key|admin|principal|jwt|bearer|permission|role)`,
+      String.raw`\bSecurity\(`,
+      String.raw`\b(?:HTTPBearer|HTTPBasic|OAuth2PasswordBearer|OAuth2AuthorizationCodeBearer|APIKeyHeader|APIKeyCookie|APIKeyQuery)\b`,
+      String.raw`\bcurrent_user\b`,
+      String.raw`\bget_(?:current_)?(?:user|session|principal|identity)\w*\(`,
+      String.raw`\bverify_\w*(?:token|signature|jwt|session|key|webhook|request)\w*\(`,
+      String.raw`\bjwt\.decode\(`,
+      String.raw`\bget_jwt_identity\(|\bverify_jwt_in_request\(`,
+      String.raw`\b(?:auth|supabase\.auth)\.get_user\(`,
+      String.raw`request\.headers(?:\.get\(\s*|\[\s*)["'](?:authorization|x-api-key|api-key|x-webhook-secret)["']`,
+      String.raw`\babort\(\s*40[13]\b`,
+      String.raw`status_code\s*=\s*40[13]\b`,
+      String.raw`\bHTTP_40[13]_\w+`,
+      String.raw`\bHTTPException\(\s*40[13]\b`,
+      String.raw`\bconstruct_event\(`,
+      String.raw`\bhmac\.compare_digest\(|\bsecrets\.compare_digest\(`,
+      String.raw`\bis_authenticated\b`,
+      // Flask session checks, and handlers that verify a password (sign-in, or re-authentication).
+      String.raw`["']\w+["']\s+not\s+in\s+(?:flask\.)?session\b|\bnot\s+session\.get\(`,
+      String.raw`\bcheck_password\w*\(|\bPasswordHasher\(|\bbcrypt\.checkpw\(`
+    ].join("|"), "i");
+    WRITE_SIGNAL_RES = [
+      /\b(?:db|session|db_session|database|conn|connection|cursor|cur|engine|tx|uow|s)\.(?:add|add_all|commit|delete|merge|bulk_save_objects|bulk_insert_mappings)\(/,
+      /\b(?:db|session|db_session|database|conn|connection|cursor|cur|engine|tx)\.(?:execute|executemany)\(/,
+      /\.objects\.(?:create|bulk_create|update_or_create|get_or_create)\(/,
+      /\.objects\.[\w.()"'=, ]*\.(?:update|delete)\(/,
+      /\.(?:save|delete)\(\s*\)/,
+      /\.(?:insert_one|insert_many|update_one|update_many|delete_one|delete_many|replace_one|find_one_and_update|find_one_and_delete|find_one_and_replace|bulk_write)\(/,
+      /\.(?:table|from_)\([^)]*\)\s*\.(?:insert|update|upsert|delete)\(/,
+      /\bsubprocess\.(?:run|call|Popen|check_output|check_call)\(|\bos\.(?:system|popen)\(/,
+      /\bstripe\.\w+\.(?:create|modify|delete|cancel)\(/,
+      /\bawait\s+[A-Z]\w*\.(?:create|filter\([^)]*\)\.(?:update|delete))\(/,
+      /\b[A-Z]\w*\.create\(/
+    ];
+    SQL_WRITE_RE = /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|REPLACE)\b/i;
+    SQL_READ_RE = /["']\s*SELECT\b/i;
+    PUBLIC_SEGMENTS = /* @__PURE__ */ new Set([
+      "auth",
+      "login",
+      "logout",
+      "signin",
+      "sign-in",
+      "signup",
+      "sign-up",
+      "signout",
+      "sign-out",
+      "register",
+      "forgot-password",
+      "reset-password",
+      "verify-email",
+      "magic-link",
+      "otp",
+      "oauth",
+      "sso",
+      "token",
+      "health",
+      "healthz",
+      "healthcheck",
+      "ping",
+      "ready",
+      "readiness",
+      "liveness"
+    ]);
+  }
+});
 
 // packages/rules/dist/app/VD-APP-003-unauth-api-route.js
-var MUTATION_METHODS = /* @__PURE__ */ new Set(["POST", "PUT", "PATCH", "DELETE"]);
-var EXPRESS_MUTATION_METHODS = /* @__PURE__ */ new Set(["post", "put", "patch", "delete"]);
-var PUBLIC_ENDPOINT_SEGMENTS = /* @__PURE__ */ new Set([
-  "auth",
-  "login",
-  "logout",
-  "signin",
-  "sign-in",
-  "signup",
-  "sign-up",
-  "signout",
-  "sign-out",
-  "register",
-  "forgot-password",
-  "reset-password",
-  "verify-email",
-  "magic-link",
-  "otp",
-  "oauth",
-  "sso",
-  "health",
-  "healthz",
-  "healthcheck",
-  "ping",
-  "ready",
-  "readiness",
-  "liveness"
-]);
 function firstEndpointSegment(segments) {
   const apiIdx = segments.lastIndexOf("api");
   if (apiIdx === -1)
@@ -20634,87 +20958,6 @@ function isPublicEndpointRoute(route) {
   const first = segments[idx]?.toLowerCase();
   return first !== void 0 && PUBLIC_ENDPOINT_SEGMENTS.has(first);
 }
-var NEXT_MIDDLEWARE_FILE_RE = /^(?:src\/)?(?:middleware|proxy)\.[cm]?[jt]s$/i;
-var MIDDLEWARE_AUTH_SIGNAL_RE = /\b(?:clerkMiddleware|authMiddleware|withAuth|NextAuth|getToken|updateSession|createMiddlewareClient|createServerClient|jwtVerify|kindeMiddleware|auth)\s*\(|supabase\.auth\.|export\s*\{\s*auth\s+as\s+(?:middleware|proxy)\b|export\s+(?:default\s+)?auth\b/;
-var APP_ROUTER_FILE_RE = /(?:^|\/)route\.[cm]?[jt]sx?$/i;
-var PAGES_API_FILE_RE = /(?:^|\/)pages\/api\/.*\.[cm]?[jt]sx?$/i;
-var AUTH_EXACT_NAMES = /* @__PURE__ */ new Set([
-  "auth",
-  "getauth",
-  "requireauth",
-  "withauth",
-  "withadmin",
-  "authenticate",
-  "verifytoken",
-  "verifyjwt",
-  "jwtverify",
-  "getserversession",
-  "getsession",
-  "getuser",
-  "currentuser",
-  "verifysession",
-  "validatesession",
-  "checkauth",
-  "assertauth",
-  "isauthenticated",
-  "authorize",
-  "requireadmin",
-  "requirerole",
-  "ensureauth",
-  "ensureauthenticated",
-  "protect",
-  "authmiddleware",
-  "constructevent",
-  "verifysignature",
-  "verifywebhooksignature",
-  "verifywebhook",
-  "timingsafeequal",
-  "getclaims",
-  "validaterequest",
-  "jwt",
-  "expressjwt",
-  "verifysessioncookie"
-]);
-var AUTH_HELPER_RE = /^(?:(?:get|require|ensure|assert|check|validate|verify|load|with)(?:current|session|signedin|loggedin|authed|authenticated)?(?:user|session|viewer|principal)|get\w*session)$/;
-var VERIFY_RECEIVER_RE = /(?:jwt|jose|jws|token|webhook|svix|wh|signature|hmac|crypto|verifier)/i;
-var WRITE_METHOD_NAMES = /* @__PURE__ */ new Set([
-  "create",
-  "createmany",
-  "update",
-  "updatemany",
-  "upsert",
-  "delete",
-  "deletemany",
-  "insert",
-  "save",
-  "remove",
-  "findoneandupdate",
-  "findoneanddelete",
-  "findbyidandupdate",
-  "findbyidanddelete",
-  "updateone",
-  "deleteone",
-  "executeraw",
-  "$executeraw",
-  "$executerawunsafe",
-  "exec",
-  "execsync"
-]);
-var NON_DB_RECEIVERS = /* @__PURE__ */ new Set([
-  "headers",
-  "searchparams",
-  "cookies",
-  "map",
-  "set",
-  "cache",
-  "weakmap",
-  "weakset",
-  "urlsearchparams",
-  "formdata",
-  "regexp"
-]);
-var SQL_WRITE_RE = /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE)\b/i;
-var SQL_READ_ONLY_RE = /^\s*SELECT\b/i;
 function isFunctionLike(node) {
   return isAstNode(node) && (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression");
 }
@@ -20747,16 +20990,6 @@ function isAuthCall(callee) {
   }
   return false;
 }
-var SECRET_ENV_NAME_RE = /(?:SECRET|TOKEN|KEY|PASSWORD|PASS)$/i;
-var AUTH_HEADER_NAMES = /* @__PURE__ */ new Set([
-  "authorization",
-  "x-api-key",
-  "api-key",
-  "x-cron-secret",
-  "x-webhook-secret",
-  "x-admin-key",
-  "x-admin-token"
-]);
 function referencesSecretEnv(node) {
   let found = false;
   walkAst(node, (child) => {
@@ -20848,19 +21081,6 @@ function extractSqlPreview(arg) {
     return templateQuasiTexts(arg).join(" ? ");
   return null;
 }
-var NON_DB_RECEIVER_RE = /^(?:headers|searchparams|params|cookies?|cookiestore|map|set|cache|weakmap|weakset|formdata|regexp|hash|hmac|cipher|decipher|signer|verifier|digest|md5|sha\d*|url|logger|console|create(?:hmac|hash|cipheriv|decipheriv|cipher|decipher|sign|verify))$/i;
-var LLM_CREATE_CHAIN_RE = /(?:^|\.)(?:chat\.completions|completions|responses|embeddings|moderations|images|audio\.speech|audio\.transcriptions)\.(?:create|generate|stream)$|^anthropic\.(?:beta\.)?messages\.(?:create|stream)$/i;
-var EXTRA_WRITE_NAMES = /* @__PURE__ */ new Set([
-  "adddoc",
-  "setdoc",
-  "updatedoc",
-  "deletedoc",
-  "insertone",
-  "insertmany",
-  "replaceone",
-  "bulkwrite",
-  "findoneandreplace"
-]);
 function isWriteCall(node, execAliases, memoryCollections = EMPTY_SET) {
   if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression")
     return false;
@@ -20879,13 +21099,13 @@ function isWriteCall(node, execAliases, memoryCollections = EMPTY_SET) {
     if (isAstNode(first) && first.type === "ObjectExpression") {
       const textProp = (Array.isArray(first["properties"]) ? first["properties"] : []).find((prop) => isAstNode(prop) && prop.type === "ObjectProperty" && /^(?:text|sql)$/.test(getCalleeName(prop["key"]) ?? ""));
       const sqlText2 = isAstNode(textProp) ? extractSqlPreview(textProp["value"]) : null;
-      return sqlText2 !== null && !SQL_READ_ONLY_RE.test(sqlText2) && SQL_WRITE_RE.test(sqlText2);
+      return sqlText2 !== null && !SQL_READ_ONLY_RE.test(sqlText2) && SQL_WRITE_RE2.test(sqlText2);
     }
     const sqlText = extractSqlPreview(first);
     if (sqlText !== null) {
       if (SQL_READ_ONLY_RE.test(sqlText))
         return false;
-      if (SQL_WRITE_RE.test(sqlText))
+      if (SQL_WRITE_RE2.test(sqlText))
         return true;
     }
     return lowerFull.startsWith("db.") || lowerFull.startsWith("pool.") || lowerFull.startsWith("client.");
@@ -20894,6 +21114,8 @@ function isWriteCall(node, execAliases, memoryCollections = EMPTY_SET) {
     return false;
   }
   if (LLM_CREATE_CHAIN_RE.test(callee))
+    return false;
+  if (/stripe\.(?:checkout\.sessions|paymentintents|setupintents)\.create$/.test(lowerFull))
     return false;
   if (EXTRA_WRITE_NAMES.has(seg))
     return true;
@@ -20911,7 +21133,6 @@ function isWriteCall(node, execAliases, memoryCollections = EMPTY_SET) {
   }
   return false;
 }
-var EMPTY_SET = /* @__PURE__ */ new Set();
 function collectMemoryCollections(ast) {
   const names = /* @__PURE__ */ new Set();
   walkAst(ast, (node) => {
@@ -20925,7 +21146,6 @@ function collectMemoryCollections(ast) {
   });
   return names;
 }
-var DENY_STATUS_CODES = /* @__PURE__ */ new Set([401, 403]);
 function hasDenyGuard(node) {
   let found = false;
   walkAst(node, (child) => {
@@ -20947,7 +21167,6 @@ function hasDenyGuard(node) {
   });
   return found;
 }
-var LIFECYCLE_HOOK_RE = /^on(?:close|error|end|exit|abort|timeout|finish|drain|open|message|session\w*|connect\w*|disconnect\w*)$/i;
 function identifierName(node) {
   return isAstNode(node) && node.type === "Identifier" ? String(node["name"] ?? "") : "";
 }
@@ -21064,177 +21283,337 @@ function pagesHandlerSupportsOnlyGet(handler) {
   });
   return checksGet && !mentionsMutation;
 }
-var vdApp003UnauthApiRoute = {
-  id: "VD-APP-003",
-  title: "Unauthenticated API mutation route performing database, admin, or payment writes",
-  severity: "high",
-  category: "auth-rls",
-  modes: ["app"],
-  fileTags: ["js-ts"],
-  run(ctx) {
-    const findings = [];
-    const nextMiddlewareAuth = ctx.files.some((f) => NEXT_MIDDLEWARE_FILE_RE.test(f.path) && MIDDLEWARE_AUTH_SIGNAL_RE.test(f.content));
-    const filesWithMountedAuth = /* @__PURE__ */ new Set();
-    for (const file of ctx.files) {
-      if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || !/\.(?:use|addHook)\s*\(/.test(file.content)) {
-        continue;
-      }
-      const ast = file.getAst();
-      if (ast && collectFileRouterAuth(ast).size > 0)
-        filesWithMountedAuth.add(file.path);
-    }
-    const push = (input, externalAuth) => {
-      findings.push(createFinding(vdApp003UnauthApiRoute, externalAuth ? { ...input, severity: "medium", why: `${input.why} ${externalAuth}` } : input));
-    };
-    for (const file of ctx.files) {
-      if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || isPublicEndpointFile(file.path))
-        continue;
-      const ast = file.getAst();
-      if (!ast)
-        continue;
-      const execAliases = collectExecAliases(ast);
-      const memoryCollections = collectMemoryCollections(ast);
-      const svixVerifiedInFile = fileUsesSvixVerify(ast);
-      const protectedRouters = collectFileRouterAuth(ast);
-      const nextExternalAuth = nextMiddlewareAuth ? "Next.js middleware performs authentication; confirm its matcher covers this route." : null;
-      const expressExternalAuth = filesWithMountedAuth.size > 0 && !filesWithMountedAuth.has(file.path) ? "Authentication middleware is mounted in another file; confirm it wraps this router." : null;
-      const functionByName = /* @__PURE__ */ new Map();
-      walkAst(ast, (node) => {
-        if (node.type === "FunctionDeclaration" && isAstNode(node["id"]) && typeof node["id"]["name"] === "string") {
-          functionByName.set(node["id"]["name"], node);
-        } else if (node.type === "VariableDeclarator" && isAstNode(node["id"]) && typeof node["id"]["name"] === "string" && isFunctionLike(node["init"])) {
-          functionByName.set(node["id"]["name"], node["init"]);
-        }
-      });
-      const appRouterHandlers = [];
-      walkAst(ast, (node) => {
-        if (isApiFile(file.path) && APP_ROUTER_FILE_RE.test(file.path) && node.type === "ExportNamedDeclaration") {
-          const decl = node["declaration"];
-          if (isAstNode(decl) && decl.type === "FunctionDeclaration" && isAstNode(decl["id"])) {
-            const method = String(decl["id"]["name"] ?? "");
-            if (MUTATION_METHODS.has(method)) {
-              appRouterHandlers.push({ method, fn: decl, reportNode: decl });
-            }
-          } else if (isAstNode(decl) && decl.type === "VariableDeclaration" && Array.isArray(decl["declarations"])) {
-            for (const item of decl["declarations"]) {
-              if (!isAstNode(item) || !isAstNode(item["id"]))
-                continue;
-              const method = String(item["id"]["name"] ?? "");
-              if (!MUTATION_METHODS.has(method))
-                continue;
-              const init = item["init"];
-              if (isFunctionLike(init)) {
-                appRouterHandlers.push({ method, fn: init, reportNode: item });
-              } else if (isAstNode(init) && init.type === "CallExpression") {
-                if (isAuthCall(init["callee"]))
-                  continue;
-                const innerFn = Array.isArray(init["arguments"]) ? init["arguments"].find(isFunctionLike) : void 0;
-                if (innerFn)
-                  appRouterHandlers.push({ method, fn: innerFn, reportNode: item });
-              } else if (isAstNode(init) && init.type === "Identifier" && typeof init["name"] === "string") {
-                const targetFn = functionByName.get(init["name"]);
-                if (targetFn)
-                  appRouterHandlers.push({ method, fn: targetFn, reportNode: item });
-              }
-            }
-          } else if (!decl && Array.isArray(node["specifiers"])) {
-            for (const spec of node["specifiers"]) {
-              if (!isAstNode(spec) || !isAstNode(spec["exported"]) || !isAstNode(spec["local"]))
-                continue;
-              const exported = String(spec["exported"]["name"] ?? "");
-              const local = String(spec["local"]["name"] ?? "");
-              if (MUTATION_METHODS.has(exported)) {
-                const targetFn = functionByName.get(local);
-                if (targetFn)
-                  appRouterHandlers.push({ method: exported, fn: targetFn, reportNode: targetFn });
-              }
-            }
-          }
-          return;
-        }
-        if (PAGES_API_FILE_RE.test(file.path) && node.type === "ExportDefaultDeclaration") {
-          const decl = node["declaration"];
-          let fn;
-          if (isFunctionLike(decl))
-            fn = decl;
-          else if (isAstNode(decl) && decl.type === "Identifier" && typeof decl["name"] === "string") {
-            fn = functionByName.get(decl["name"]);
-          }
-          if (fn && !pagesHandlerSupportsOnlyGet(fn) && hasWriteOperation(fn, execAliases, memoryCollections) && !hasAuthVerification(fn, svixVerifiedInFile)) {
-            const loc = getNodeLoc(fn);
-            push({
+var MUTATION_METHODS, EXPRESS_MUTATION_METHODS, PUBLIC_ENDPOINT_SEGMENTS, NEXT_MIDDLEWARE_FILE_RE, MIDDLEWARE_AUTH_SIGNAL_RE, APP_ROUTER_FILE_RE, PAGES_API_FILE_RE, AUTH_EXACT_NAMES, AUTH_HELPER_RE, VERIFY_RECEIVER_RE, WRITE_METHOD_NAMES, NON_DB_RECEIVERS, SQL_WRITE_RE2, SQL_READ_ONLY_RE, SECRET_ENV_NAME_RE, AUTH_HEADER_NAMES, NON_DB_RECEIVER_RE, LLM_CREATE_CHAIN_RE, EXTRA_WRITE_NAMES, EMPTY_SET, DENY_STATUS_CODES, LIFECYCLE_HOOK_RE, vdApp003UnauthApiRoute;
+var init_VD_APP_003_unauth_api_route = __esm({
+  "packages/rules/dist/app/VD-APP-003-unauth-api-route.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    init_python_routes();
+    MUTATION_METHODS = /* @__PURE__ */ new Set(["POST", "PUT", "PATCH", "DELETE"]);
+    EXPRESS_MUTATION_METHODS = /* @__PURE__ */ new Set(["post", "put", "patch", "delete"]);
+    PUBLIC_ENDPOINT_SEGMENTS = /* @__PURE__ */ new Set([
+      "auth",
+      "login",
+      "logout",
+      "signin",
+      "sign-in",
+      "signup",
+      "sign-up",
+      "signout",
+      "sign-out",
+      "register",
+      "forgot-password",
+      "reset-password",
+      "verify-email",
+      "magic-link",
+      "otp",
+      "oauth",
+      "sso",
+      "health",
+      "healthz",
+      "healthcheck",
+      "ping",
+      "ready",
+      "readiness",
+      "liveness"
+    ]);
+    NEXT_MIDDLEWARE_FILE_RE = /^(?:src\/)?(?:middleware|proxy)\.[cm]?[jt]s$/i;
+    MIDDLEWARE_AUTH_SIGNAL_RE = /\b(?:clerkMiddleware|authMiddleware|withAuth|NextAuth|getToken|updateSession|createMiddlewareClient|createServerClient|jwtVerify|kindeMiddleware|auth)\s*\(|supabase\.auth\.|export\s*\{\s*auth\s+as\s+(?:middleware|proxy)\b|export\s+(?:default\s+)?auth\b/;
+    APP_ROUTER_FILE_RE = /(?:^|\/)route\.[cm]?[jt]sx?$/i;
+    PAGES_API_FILE_RE = /(?:^|\/)pages\/api\/.*\.[cm]?[jt]sx?$/i;
+    AUTH_EXACT_NAMES = /* @__PURE__ */ new Set([
+      "auth",
+      "getauth",
+      "requireauth",
+      "withauth",
+      "withadmin",
+      "authenticate",
+      "verifytoken",
+      "verifyjwt",
+      "jwtverify",
+      "getserversession",
+      "getsession",
+      "getuser",
+      "currentuser",
+      "verifysession",
+      "validatesession",
+      "checkauth",
+      "assertauth",
+      "isauthenticated",
+      "authorize",
+      "requireadmin",
+      "requirerole",
+      "ensureauth",
+      "ensureauthenticated",
+      "protect",
+      "authmiddleware",
+      "constructevent",
+      "verifysignature",
+      "verifywebhooksignature",
+      "verifywebhook",
+      "timingsafeequal",
+      "getclaims",
+      "validaterequest",
+      "jwt",
+      "expressjwt",
+      "verifysessioncookie"
+    ]);
+    AUTH_HELPER_RE = /^(?:(?:get|require|ensure|assert|check|validate|verify|load|with)(?:current|session|signedin|loggedin|authed|authenticated)?(?:user|session|viewer|principal)|get\w*session|(?:get|require|load)(?:server|current|session)(?:user)?profile)$/;
+    VERIFY_RECEIVER_RE = /(?:jwt|jose|jws|token|webhook|svix|wh|signature|hmac|crypto|verifier)/i;
+    WRITE_METHOD_NAMES = /* @__PURE__ */ new Set([
+      "create",
+      "createmany",
+      "update",
+      "updatemany",
+      "upsert",
+      "delete",
+      "deletemany",
+      "insert",
+      "save",
+      "remove",
+      "findoneandupdate",
+      "findoneanddelete",
+      "findbyidandupdate",
+      "findbyidanddelete",
+      "updateone",
+      "deleteone",
+      "executeraw",
+      "$executeraw",
+      "$executerawunsafe",
+      "exec",
+      "execsync"
+    ]);
+    NON_DB_RECEIVERS = /* @__PURE__ */ new Set([
+      "headers",
+      "searchparams",
+      "cookies",
+      "map",
+      "set",
+      "cache",
+      "weakmap",
+      "weakset",
+      "urlsearchparams",
+      "formdata",
+      "regexp"
+    ]);
+    SQL_WRITE_RE2 = /\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE)\b/i;
+    SQL_READ_ONLY_RE = /^\s*SELECT\b/i;
+    SECRET_ENV_NAME_RE = /(?:SECRET|TOKEN|KEY|PASSWORD|PASS)$/i;
+    AUTH_HEADER_NAMES = /* @__PURE__ */ new Set([
+      "authorization",
+      "x-api-key",
+      "api-key",
+      "x-cron-secret",
+      "x-webhook-secret",
+      "x-admin-key",
+      "x-admin-token"
+    ]);
+    NON_DB_RECEIVER_RE = /^(?:headers|searchparams|params|cookies?|cookiestore|map|set|cache|weakmap|weakset|formdata|regexp|hash|hmac|cipher|decipher|signer|verifier|digest|md5|sha\d*|url|logger|console|create(?:hmac|hash|cipheriv|decipheriv|cipher|decipher|sign|verify))$/i;
+    LLM_CREATE_CHAIN_RE = /(?:^|\.)(?:chat\.completions|completions|responses|embeddings|moderations|images|audio\.speech|audio\.transcriptions)\.(?:create|generate|stream)$|^anthropic\.(?:beta\.)?messages\.(?:create|stream)$/i;
+    EXTRA_WRITE_NAMES = /* @__PURE__ */ new Set([
+      "adddoc",
+      "setdoc",
+      "updatedoc",
+      "deletedoc",
+      "insertone",
+      "insertmany",
+      "replaceone",
+      "bulkwrite",
+      "findoneandreplace"
+    ]);
+    EMPTY_SET = /* @__PURE__ */ new Set();
+    DENY_STATUS_CODES = /* @__PURE__ */ new Set([401, 403]);
+    LIFECYCLE_HOOK_RE = /^on(?:close|error|end|exit|abort|timeout|finish|drain|open|message|session\w*|connect\w*|disconnect\w*)$/i;
+    vdApp003UnauthApiRoute = {
+      id: "VD-APP-003",
+      title: "Unauthenticated API mutation route performing database, admin, or payment writes",
+      severity: "high",
+      category: "auth-rls",
+      modes: ["app"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        const pythonExternalAuth = hasExternalPythonRouterAuth(ctx.files);
+        const ninjaAuth = hasGlobalNinjaAuth(ctx.files);
+        for (const file of ctx.files) {
+          if (!file.tags.has("python") || isTestOrFixturePath(file.path))
+            continue;
+          if (ninjaAuth && usesNinjaRouter(file))
+            continue;
+          for (const hit of analyzePythonRoutes(file, pythonExternalAuth)) {
+            const input = {
               file: file.path,
-              line: loc.line,
-              ...loc.column !== void 0 ? { column: loc.column } : {},
-              snippet: lineSnippet(file, loc.line),
-              why: "Pages API handler performs write operations without verifying caller authentication or webhook signatures.",
-              remediation: "Verify the caller session/token (e.g., getServerSession, getUser, verifyToken) or webhook signature before executing database or admin writes."
-            }, nextExternalAuth);
+              line: hit.line,
+              snippet: lineSnippet(file, hit.line),
+              why: `${hit.method} route "${hit.route}" writes data without any authentication dependency, decorator, or token check.`,
+              remediation: "Add an auth dependency (FastAPI: Depends(get_current_user) or Security(...); Flask: @login_required / @jwt_required) or reject the request with 401/403 before writing."
+            };
+            findings.push(createFinding(vdApp003UnauthApiRoute, hit.externalAuth ? { ...input, severity: "medium", why: `${input.why} ${hit.externalAuth}` } : input));
           }
-          return;
         }
-        if (node.type === "CallExpression") {
-          const callee = getCalleeName(node["callee"]);
-          if (!callee || !callee.includes("."))
-            return;
-          const method = lastSegment(callee).toLowerCase();
-          if (!EXPRESS_MUTATION_METHODS.has(method))
-            return;
-          const receiver = callee.slice(0, callee.lastIndexOf("."));
-          if (protectedRouters.has(receiver))
-            return;
-          const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
-          if (args.length < 2)
-            return;
-          const routePath = staticStringValue(args[0]);
-          if (!routePath || !routePath.startsWith("/"))
-            return;
-          if (isPublicEndpointRoute(routePath))
-            return;
-          const trailing = args.slice(1);
-          if (trailing.some((arg) => argIsAuthMiddleware(arg) || optionsDeclareAuthHook(arg)))
-            return;
-          for (const arg of trailing) {
-            const handlerFn = isFunctionLike(arg) ? arg : isAstNode(arg) && arg.type === "Identifier" && typeof arg["name"] === "string" ? functionByName.get(arg["name"]) : void 0;
-            if (!handlerFn)
-              continue;
-            if (hasWriteOperation(handlerFn, execAliases, memoryCollections) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
-              const loc = getNodeLoc(node);
+        const nextMiddlewareAuth = ctx.files.some((f) => NEXT_MIDDLEWARE_FILE_RE.test(f.path) && MIDDLEWARE_AUTH_SIGNAL_RE.test(f.content));
+        const filesWithMountedAuth = /* @__PURE__ */ new Set();
+        for (const file of ctx.files) {
+          if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || !/\.(?:use|addHook)\s*\(/.test(file.content)) {
+            continue;
+          }
+          const ast = file.getAst();
+          if (ast && collectFileRouterAuth(ast).size > 0)
+            filesWithMountedAuth.add(file.path);
+        }
+        const push = (input, externalAuth) => {
+          findings.push(createFinding(vdApp003UnauthApiRoute, externalAuth ? { ...input, severity: "medium", why: `${input.why} ${externalAuth}` } : input));
+        };
+        for (const file of ctx.files) {
+          if (!file.tags.has("js-ts") || isTestOrFixturePath(file.path) || isPublicEndpointFile(file.path))
+            continue;
+          const ast = file.getAst();
+          if (!ast)
+            continue;
+          const execAliases = collectExecAliases(ast);
+          const memoryCollections = collectMemoryCollections(ast);
+          const svixVerifiedInFile = fileUsesSvixVerify(ast);
+          const protectedRouters = collectFileRouterAuth(ast);
+          const nextExternalAuth = nextMiddlewareAuth ? "Next.js middleware performs authentication; confirm its matcher covers this route." : null;
+          const expressExternalAuth = filesWithMountedAuth.size > 0 && !filesWithMountedAuth.has(file.path) ? "Authentication middleware is mounted in another file; confirm it wraps this router." : null;
+          const functionByName = /* @__PURE__ */ new Map();
+          walkAst(ast, (node) => {
+            if (node.type === "FunctionDeclaration" && isAstNode(node["id"]) && typeof node["id"]["name"] === "string") {
+              functionByName.set(node["id"]["name"], node);
+            } else if (node.type === "VariableDeclarator" && isAstNode(node["id"]) && typeof node["id"]["name"] === "string" && isFunctionLike(node["init"])) {
+              functionByName.set(node["id"]["name"], node["init"]);
+            }
+          });
+          const appRouterHandlers = [];
+          walkAst(ast, (node) => {
+            if (isApiFile(file.path) && APP_ROUTER_FILE_RE.test(file.path) && node.type === "ExportNamedDeclaration") {
+              const decl = node["declaration"];
+              if (isAstNode(decl) && decl.type === "FunctionDeclaration" && isAstNode(decl["id"])) {
+                const method = String(decl["id"]["name"] ?? "");
+                if (MUTATION_METHODS.has(method)) {
+                  appRouterHandlers.push({ method, fn: decl, reportNode: decl });
+                }
+              } else if (isAstNode(decl) && decl.type === "VariableDeclaration" && Array.isArray(decl["declarations"])) {
+                for (const item of decl["declarations"]) {
+                  if (!isAstNode(item) || !isAstNode(item["id"]))
+                    continue;
+                  const method = String(item["id"]["name"] ?? "");
+                  if (!MUTATION_METHODS.has(method))
+                    continue;
+                  const init = item["init"];
+                  if (isFunctionLike(init)) {
+                    appRouterHandlers.push({ method, fn: init, reportNode: item });
+                  } else if (isAstNode(init) && init.type === "CallExpression") {
+                    if (isAuthCall(init["callee"]))
+                      continue;
+                    const innerFn = Array.isArray(init["arguments"]) ? init["arguments"].find(isFunctionLike) : void 0;
+                    if (innerFn)
+                      appRouterHandlers.push({ method, fn: innerFn, reportNode: item });
+                  } else if (isAstNode(init) && init.type === "Identifier" && typeof init["name"] === "string") {
+                    const targetFn = functionByName.get(init["name"]);
+                    if (targetFn)
+                      appRouterHandlers.push({ method, fn: targetFn, reportNode: item });
+                  }
+                }
+              } else if (!decl && Array.isArray(node["specifiers"])) {
+                for (const spec of node["specifiers"]) {
+                  if (!isAstNode(spec) || !isAstNode(spec["exported"]) || !isAstNode(spec["local"]))
+                    continue;
+                  const exported = String(spec["exported"]["name"] ?? "");
+                  const local = String(spec["local"]["name"] ?? "");
+                  if (MUTATION_METHODS.has(exported)) {
+                    const targetFn = functionByName.get(local);
+                    if (targetFn)
+                      appRouterHandlers.push({ method: exported, fn: targetFn, reportNode: targetFn });
+                  }
+                }
+              }
+              return;
+            }
+            if (PAGES_API_FILE_RE.test(file.path) && node.type === "ExportDefaultDeclaration") {
+              const decl = node["declaration"];
+              let fn;
+              if (isFunctionLike(decl))
+                fn = decl;
+              else if (isAstNode(decl) && decl.type === "Identifier" && typeof decl["name"] === "string") {
+                fn = functionByName.get(decl["name"]);
+              }
+              if (fn && !pagesHandlerSupportsOnlyGet(fn) && hasWriteOperation(fn, execAliases, memoryCollections) && !hasAuthVerification(fn, svixVerifiedInFile)) {
+                const loc = getNodeLoc(fn);
+                push({
+                  file: file.path,
+                  line: loc.line,
+                  ...loc.column !== void 0 ? { column: loc.column } : {},
+                  snippet: lineSnippet(file, loc.line),
+                  why: "Pages API handler performs write operations without verifying caller authentication or webhook signatures.",
+                  remediation: "Verify the caller session/token (e.g., getServerSession, getUser, verifyToken) or webhook signature before executing database or admin writes."
+                }, nextExternalAuth);
+              }
+              return;
+            }
+            if (node.type === "CallExpression") {
+              const callee = getCalleeName(node["callee"]);
+              if (!callee || !callee.includes("."))
+                return;
+              const method = lastSegment(callee).toLowerCase();
+              if (!EXPRESS_MUTATION_METHODS.has(method))
+                return;
+              const receiver = callee.slice(0, callee.lastIndexOf("."));
+              if (protectedRouters.has(receiver))
+                return;
+              const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+              if (args.length < 2)
+                return;
+              const routePath = staticStringValue(args[0]);
+              if (!routePath || !routePath.startsWith("/"))
+                return;
+              if (isPublicEndpointRoute(routePath))
+                return;
+              const trailing = args.slice(1);
+              if (trailing.some((arg) => argIsAuthMiddleware(arg) || optionsDeclareAuthHook(arg)))
+                return;
+              for (const arg of trailing) {
+                const handlerFn = isFunctionLike(arg) ? arg : isAstNode(arg) && arg.type === "Identifier" && typeof arg["name"] === "string" ? functionByName.get(arg["name"]) : void 0;
+                if (!handlerFn)
+                  continue;
+                if (hasWriteOperation(handlerFn, execAliases, memoryCollections) && !hasAuthVerification(handlerFn, svixVerifiedInFile)) {
+                  const loc = getNodeLoc(node);
+                  push({
+                    file: file.path,
+                    line: loc.line,
+                    ...loc.column !== void 0 ? { column: loc.column } : {},
+                    snippet: lineSnippet(file, loc.line),
+                    why: `${method.toUpperCase()} route "${routePath}" executes write operations without authentication middleware or session verification.`,
+                    remediation: "Attach authentication middleware (such as requireAuth/verifyToken) or validate the user session/webhook signature at the start of the handler."
+                  }, expressExternalAuth);
+                  break;
+                }
+              }
+            }
+          });
+          for (const entry of appRouterHandlers) {
+            if (hasWriteOperation(entry.fn, execAliases, memoryCollections) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
+              const loc = getNodeLoc(entry.reportNode);
               push({
                 file: file.path,
                 line: loc.line,
                 ...loc.column !== void 0 ? { column: loc.column } : {},
                 snippet: lineSnippet(file, loc.line),
-                why: `${method.toUpperCase()} route "${routePath}" executes write operations without authentication middleware or session verification.`,
-                remediation: "Attach authentication middleware (such as requireAuth/verifyToken) or validate the user session/webhook signature at the start of the handler."
-              }, expressExternalAuth);
-              break;
+                why: `API ${entry.method} handler performs write operations without verifying caller authentication or webhook signatures.`,
+                remediation: "Call an auth helper (such as auth(), getServerSession(), getUser(), or verifyToken()) and return 401/403 before performing mutations."
+              }, nextExternalAuth);
             }
           }
         }
-      });
-      for (const entry of appRouterHandlers) {
-        if (hasWriteOperation(entry.fn, execAliases, memoryCollections) && !hasAuthVerification(entry.fn, svixVerifiedInFile)) {
-          const loc = getNodeLoc(entry.reportNode);
-          push({
-            file: file.path,
-            line: loc.line,
-            ...loc.column !== void 0 ? { column: loc.column } : {},
-            snippet: lineSnippet(file, loc.line),
-            why: `API ${entry.method} handler performs write operations without verifying caller authentication or webhook signatures.`,
-            remediation: "Call an auth helper (such as auth(), getServerSession(), getUser(), or verifyToken()) and return 401/403 before performing mutations."
-          }, nextExternalAuth);
-        }
+        return findings;
       }
-    }
-    return findings;
+    };
   }
-};
+});
 
 // packages/rules/dist/app/VD-APP-004-wildcard-cors.js
-var ALLOW_ORIGIN_HEADER = "access-control-allow-origin";
-var ALLOW_CREDS_HEADER = "access-control-allow-credentials";
-var ALLOWLIST_CALL_RE = /(?:includes|has|indexOf|test|match|some)$/i;
 function isTrueValue(node) {
   if (!isAstNode(node))
     return false;
@@ -21554,140 +21933,253 @@ function scanJsonConfigForCors(file, out) {
   };
   walkJson(parsed);
 }
-var vdApp004WildcardCors = {
-  id: "VD-APP-004",
-  title: "Overly permissive CORS configuration with credentials or unchecked origin reflection",
-  severity: "high",
-  category: "web-security",
-  modes: ["app"],
-  fileTags: ["js-ts", "config"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (isTestOrFixturePath(file.path))
-        continue;
-      if (!file.tags.has("js-ts")) {
-        scanJsonConfigForCors(file, findings);
+var ALLOW_ORIGIN_HEADER, ALLOW_CREDS_HEADER, ALLOWLIST_CALL_RE, vdApp004WildcardCors;
+var init_VD_APP_004_wildcard_cors = __esm({
+  "packages/rules/dist/app/VD-APP-004-wildcard-cors.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    ALLOW_ORIGIN_HEADER = "access-control-allow-origin";
+    ALLOW_CREDS_HEADER = "access-control-allow-credentials";
+    ALLOWLIST_CALL_RE = /(?:includes|has|indexOf|test|match|some)$/i;
+    vdApp004WildcardCors = {
+      id: "VD-APP-004",
+      title: "Overly permissive CORS configuration with credentials or unchecked origin reflection",
+      severity: "high",
+      category: "web-security",
+      modes: ["app"],
+      fileTags: ["js-ts", "config"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (isTestOrFixturePath(file.path))
+            continue;
+          if (!file.tags.has("js-ts")) {
+            scanJsonConfigForCors(file, findings);
+            continue;
+          }
+          const ast = file.getAst();
+          if (!ast)
+            continue;
+          const scopeInfo = /* @__PURE__ */ new WeakMap();
+          const infoFor = (scope) => {
+            let cached = scopeInfo.get(scope);
+            if (!cached) {
+              const originVars = collectOriginVariables(scope);
+              const hasAllowlist = scopeHasOriginAllowlistCheck(scope, originVars);
+              cached = { originVars, hasAllowlist };
+              scopeInfo.set(scope, cached);
+            }
+            return cached;
+          };
+          const scopeHeaderSets = /* @__PURE__ */ new WeakMap();
+          const stateFor = (scope) => {
+            let state = scopeHeaderSets.get(scope);
+            if (!state) {
+              state = { wildcardLine: null, reflectLoc: null, credsTrue: false };
+              scopeHeaderSets.set(scope, state);
+            }
+            return state;
+          };
+          walkAst(ast, (node, ancestors) => {
+            const scope = enclosingScope(ancestors, ast);
+            const { originVars, hasAllowlist } = infoFor(scope);
+            if (node.type === "ArrayExpression") {
+              inspectKeyValHeaderArray(node, file, findings);
+            } else if (node.type === "ObjectExpression") {
+              inspectHeaderObject(node, file, originVars, hasAllowlist, findings);
+            } else if (node.type === "CallExpression") {
+              inspectCorsCall(node, file, originVars, hasAllowlist, findings);
+              const callee = getCalleeName(node["callee"]);
+              const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+              if (callee && (/(?:^|\.)setHeader$/i.test(callee) || /(?:^|\.)header$/i.test(callee) || /(?:^|\.)headers\.set$/i.test(callee) || /(?:^|\.)headers\.append$/i.test(callee)) && args.length >= 2) {
+                const headerName = staticStringValue(args[0])?.toLowerCase();
+                if (headerName === ALLOW_ORIGIN_HEADER) {
+                  if (isWildcardOrigin(args[1])) {
+                    stateFor(scope).wildcardLine = getNodeLoc(node).line;
+                  } else if (isOriginHeaderAccess(args[1], originVars) && !hasAllowlist) {
+                    stateFor(scope).reflectLoc = getNodeLoc(node);
+                  }
+                } else if (headerName === ALLOW_CREDS_HEADER && isTrueValue(args[1])) {
+                  stateFor(scope).credsTrue = true;
+                }
+              }
+            }
+          });
+          walkAst(ast, (node) => {
+            if (!isFunctionBoundary(node))
+              return;
+            const state = scopeHeaderSets.get(node);
+            if (state?.credsTrue && state.reflectLoc) {
+              const loc = state.reflectLoc;
+              findings.push(createFinding(vdApp004WildcardCors, {
+                file: file.path,
+                line: loc.line,
+                ...loc.column !== void 0 ? { column: loc.column } : {},
+                snippet: lineSnippet(file, loc.line),
+                why: "Request Origin header is reflected into Access-Control-Allow-Origin with credentials enabled and no allowlist check.",
+                remediation: "Verify the request Origin against a strict allowlist before setting Access-Control-Allow-Origin."
+              }));
+            }
+            if (state && state.wildcardLine !== null && state.credsTrue) {
+              const line = state.wildcardLine;
+              findings.push(createFinding(vdApp004WildcardCors, {
+                file: file.path,
+                line,
+                snippet: lineSnippet(file, line),
+                why: 'Response sets "Access-Control-Allow-Origin: *" together with "Access-Control-Allow-Credentials: true".',
+                remediation: "Replace '*' with an allowlisted origin when Access-Control-Allow-Credentials is set to true."
+              }));
+              scopeHeaderSets.delete(node);
+            }
+          });
+        }
+        return findings;
+      }
+    };
+  }
+});
+
+// packages/rules/dist/app/python-injection.js
+function stripComment2(line) {
+  const idx = line.indexOf("#");
+  if (idx === -1)
+    return line;
+  const before = line.slice(0, idx);
+  const quotes = (before.match(/["']/g) ?? []).length;
+  return quotes % 2 === 0 ? before : line;
+}
+function statementAt(lines, i) {
+  let text = lines[i] ?? "";
+  let depth = 0;
+  const count = (s) => {
+    for (const ch of s)
+      depth += ch === "(" || ch === "[" || ch === "{" ? 1 : ch === ")" || ch === "]" || ch === "}" ? -1 : 0;
+  };
+  count(text);
+  let triple = (text.match(/'''|"""/g) ?? []).length % 2 === 1;
+  let j = i + 1;
+  while ((depth > 0 || triple) && j < lines.length && j - i < 30) {
+    const next = lines[j] ?? "";
+    text += `
+${next}`;
+    count(next);
+    if ((next.match(/'''|"""/g) ?? []).length % 2 === 1)
+      triple = !triple;
+    j += 1;
+  }
+  return text;
+}
+function analyzePythonInjection(file) {
+  const content = file.content;
+  if (!/\b(?:execute|executemany|render_template_string|yaml\.load|pickle\.loads?|eval|exec|Template)\s*\(/.test(content))
+    return [];
+  const lines = file.lines;
+  const hits = [];
+  const sqlVars = /* @__PURE__ */ new Set();
+  const requestTemplateVars = /* @__PURE__ */ new Set();
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = stripComment2(lines[i] ?? "");
+    if (!raw.trim())
+      continue;
+    const assign = /^\s*([A-Za-z_]\w*)\s*=\s*(.+)$/.exec(raw);
+    if (assign?.[1] && !/^\s*[=!<>]/.test(assign[2] ?? "")) {
+      const stmt = statementAt(lines, i);
+      const rhs = stmt.slice(stmt.indexOf("=") + 1);
+      if (FORMATTED_RE.test(rhs) && SQL_SHAPE_RE.test(rhs))
+        sqlVars.add(assign[1]);
+      if (FORMATTED_RE.test(rhs) && REQUEST_RE.test(rhs) && /<\w|\{\{|\{%/.test(rhs))
+        requestTemplateVars.add(assign[1]);
+      if (REQUEST_RE.test(rhs) && /(?:%|\.format\(|\+|\bf["'])/.test(rhs) && /<\w/.test(rhs))
+        requestTemplateVars.add(assign[1]);
+    }
+    const exec = /\.(?:execute|executemany|exec_driver_sql)\(\s*(.*)$/.exec(raw);
+    if (exec) {
+      const stmt = statementAt(lines, i);
+      const argText = stmt.slice(stmt.search(/\.(?:execute|executemany|exec_driver_sql)\(/));
+      const firstArg = /\(\s*([A-Za-z_]\w*)\s*[,)]/.exec(argText)?.[1];
+      const inline = FORMATTED_RE.test(argText.split(/,\s*(?:\(|\[|\{|params|parameters)/)[0] ?? "") && SQL_SHAPE_RE.test(argText);
+      if (inline || firstArg && sqlVars.has(firstArg)) {
+        hits.push({
+          line: i + 1,
+          why: "SQL text is built with f-strings, % formatting, .format() or concatenation and passed to execute(), so user input can change the query (SQL injection).",
+          remediation: 'Pass values separately: cursor.execute("SELECT ... WHERE username = %s", (username,)) or use SQLAlchemy text() with bound parameters.'
+        });
         continue;
       }
-      const ast = file.getAst();
-      if (!ast)
+    }
+    const tpl = /\brender_template_string\(\s*([^,)]+)/.exec(raw);
+    if (tpl) {
+      const arg = (tpl[1] ?? "").trim();
+      if (requestTemplateVars.has(arg) || REQUEST_RE.test(arg) && FORMATTED_RE.test(statementAt(lines, i)) || REQUEST_RE.test(arg)) {
+        hits.push({
+          line: i + 1,
+          severity: "critical",
+          why: "Request data is placed inside a template string that Jinja then renders. Attackers can send {{ ... }} expressions and run code on the server (SSTI).",
+          remediation: "Use render_template() with a template file and pass request data as a variable; never format it into the template source."
+        });
         continue;
-      const scopeInfo = /* @__PURE__ */ new WeakMap();
-      const infoFor = (scope) => {
-        let cached = scopeInfo.get(scope);
-        if (!cached) {
-          const originVars = collectOriginVariables(scope);
-          const hasAllowlist = scopeHasOriginAllowlistCheck(scope, originVars);
-          cached = { originVars, hasAllowlist };
-          scopeInfo.set(scope, cached);
-        }
-        return cached;
-      };
-      const scopeHeaderSets = /* @__PURE__ */ new WeakMap();
-      const stateFor = (scope) => {
-        let state = scopeHeaderSets.get(scope);
-        if (!state) {
-          state = { wildcardLine: null, reflectLoc: null, credsTrue: false };
-          scopeHeaderSets.set(scope, state);
-        }
-        return state;
-      };
-      walkAst(ast, (node, ancestors) => {
-        const scope = enclosingScope(ancestors, ast);
-        const { originVars, hasAllowlist } = infoFor(scope);
-        if (node.type === "ArrayExpression") {
-          inspectKeyValHeaderArray(node, file, findings);
-        } else if (node.type === "ObjectExpression") {
-          inspectHeaderObject(node, file, originVars, hasAllowlist, findings);
-        } else if (node.type === "CallExpression") {
-          inspectCorsCall(node, file, originVars, hasAllowlist, findings);
-          const callee = getCalleeName(node["callee"]);
-          const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
-          if (callee && (/(?:^|\.)setHeader$/i.test(callee) || /(?:^|\.)header$/i.test(callee) || /(?:^|\.)headers\.set$/i.test(callee) || /(?:^|\.)headers\.append$/i.test(callee)) && args.length >= 2) {
-            const headerName = staticStringValue(args[0])?.toLowerCase();
-            if (headerName === ALLOW_ORIGIN_HEADER) {
-              if (isWildcardOrigin(args[1])) {
-                stateFor(scope).wildcardLine = getNodeLoc(node).line;
-              } else if (isOriginHeaderAccess(args[1], originVars) && !hasAllowlist) {
-                stateFor(scope).reflectLoc = getNodeLoc(node);
-              }
-            } else if (headerName === ALLOW_CREDS_HEADER && isTrueValue(args[1])) {
-              stateFor(scope).credsTrue = true;
-            }
-          }
-        }
+      }
+    }
+    const yaml = /\byaml\.load\((.*)$/.exec(raw);
+    if (yaml) {
+      const stmt = statementAt(lines, i);
+      const loader = /Loader\s*=\s*([\w.]+)/.exec(stmt)?.[1];
+      if (!loader || /^(?:yaml\.)?(?:Unsafe|Full)?Loader$/.test(loader)) {
+        hits.push({
+          line: i + 1,
+          why: "yaml.load() without SafeLoader can build arbitrary Python objects from the document, which lets a crafted file run code.",
+          remediation: "Use yaml.safe_load(...) or yaml.load(data, Loader=yaml.SafeLoader)."
+        });
+        continue;
+      }
+    }
+    if (/\bpickle\.loads?\(/.test(raw) && (REQUEST_RE.test(raw) || /\b(?:request|upload|data|payload|body)\b/i.test(raw))) {
+      hits.push({
+        line: i + 1,
+        why: "pickle.load()/loads() on data that may come from a request runs arbitrary code during unpickling.",
+        remediation: "Accept JSON (or another data-only format) from clients; never unpickle untrusted input."
       });
-      walkAst(ast, (node) => {
-        if (!isFunctionBoundary(node))
-          return;
-        const state = scopeHeaderSets.get(node);
-        if (state?.credsTrue && state.reflectLoc) {
-          const loc = state.reflectLoc;
-          findings.push(createFinding(vdApp004WildcardCors, {
-            file: file.path,
-            line: loc.line,
-            ...loc.column !== void 0 ? { column: loc.column } : {},
-            snippet: lineSnippet(file, loc.line),
-            why: "Request Origin header is reflected into Access-Control-Allow-Origin with credentials enabled and no allowlist check.",
-            remediation: "Verify the request Origin against a strict allowlist before setting Access-Control-Allow-Origin."
-          }));
-        }
-        if (state && state.wildcardLine !== null && state.credsTrue) {
-          const line = state.wildcardLine;
-          findings.push(createFinding(vdApp004WildcardCors, {
-            file: file.path,
-            line,
-            snippet: lineSnippet(file, line),
-            why: 'Response sets "Access-Control-Allow-Origin: *" together with "Access-Control-Allow-Credentials: true".',
-            remediation: "Replace '*' with an allowlisted origin when Access-Control-Allow-Credentials is set to true."
-          }));
-          scopeHeaderSets.delete(node);
-        }
+      continue;
+    }
+    if (/(?<![\w.])(?:eval|exec)\(/.test(raw) && REQUEST_RE.test(raw)) {
+      hits.push({
+        line: i + 1,
+        severity: "critical",
+        why: "Request data is passed to eval()/exec(), so anyone can run Python code on the server.",
+        remediation: "Parse the input explicitly (int(), float(), json.loads()) or use ast.literal_eval for literals."
       });
     }
-    return findings;
   }
-};
+  return hits;
+}
+var SQL_SHAPE_RE, FORMATTED_RE, REQUEST_RE;
+var init_python_injection = __esm({
+  "packages/rules/dist/app/python-injection.js"() {
+    "use strict";
+    SQL_SHAPE_RE = /\b(?:SELECT\s[\s\S]*?\bFROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|DROP\s+TABLE|WHERE)\b/i;
+    FORMATTED_RE = /\bf(["'])(?:(?!\1).)*\{[^}]+\}|["']\s*%\s*[\w(]|["']\s*\.format\(|["']\s*\+\s*\w|\w\s*\+\s*["']/;
+    REQUEST_RE = /\brequest\.(?:args|form|json|values|data|get_json|query_params|path_params|url|cookies|headers|files)\b|\brequest\.(?:GET|POST)\b/;
+  }
+});
 
 // packages/rules/dist/app/VD-APP-005-injection-sinks.js
-var SQL_RAW_CALLEE_RE = /(?:^|\.)(?:\$queryRawUnsafe|\$executeRawUnsafe)$|^sql\.raw$|\.(?:whereRaw|orWhereRaw|havingRaw|orHavingRaw|orderByRaw|groupByRaw|joinRaw|selectRaw|fromRaw)$/;
-var SQL_AMBIGUOUS_CALLEE_RE = /(?:^|\.)query$|\.(?:execute|raw|unsafe)$/;
-var SQL_SHAPE_RE = /\bSELECT\b[\s\S]{1,2000}?\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+[\w."`]+\s+SET\b|\bDELETE\s+FROM\b|\bWHERE\s+[\w."`]+\s*(?:=|<|>|!=|\bIN\b|\bLIKE\b|\bIS\b)|\bORDER\s+BY\b|\b(?:DROP|CREATE|ALTER|TRUNCATE)\s+TABLE\b/i;
-var SANITIZER_NAMES = /* @__PURE__ */ new Set([
-  "sanitize",
-  "sanitizehtml",
-  "xss",
-  "purify",
-  "cleanhtml",
-  "escapehtml",
-  "escape",
-  "encode",
-  "htmlescape"
-]);
-var SHELL_ESCAPE_CALL_RE = /(?:^|\.)(?:shell[-_]?escape|shell[-_]?quote|escape[-_]?shell[-_]?arg|shq|quote)$/i;
-var TRUSTED_COMMAND_IDENTIFIERS = /* @__PURE__ */ new Set(["__dirname", "__filename"]);
-var TRUSTED_COMMAND_MEMBERS = /* @__PURE__ */ new Set([
-  "process.platform",
-  "process.arch",
-  "process.execPath",
-  "process.pid"
-]);
-var TRUSTED_COMMAND_CALLS = /* @__PURE__ */ new Set([
-  "process.cwd",
-  "os.tmpdir",
-  "os.homedir",
-  "os.platform",
-  "path.join",
-  "path.resolve",
-  "path.dirname",
-  "path.basename",
-  "join",
-  "resolve",
-  "dirname",
-  "fileURLToPath",
-  "JSON.stringify"
-]);
+function isPlaceholderList(node) {
+  if (!isAstNode(node) || node.type !== "CallExpression")
+    return false;
+  const join6 = node["callee"];
+  if (!isAstNode(join6) || join6.type !== "MemberExpression" || getCalleeName(join6["property"]) !== "join")
+    return false;
+  const map = join6["object"];
+  if (!isAstNode(map) || map.type !== "CallExpression")
+    return false;
+  const mapCallee = map["callee"];
+  if (!isAstNode(mapCallee) || mapCallee.type !== "MemberExpression" || getCalleeName(mapCallee["property"]) !== "map")
+    return false;
+  const fn = Array.isArray(map["arguments"]) ? map["arguments"][0] : void 0;
+  return isAstNode(fn) && fn.type === "ArrowFunctionExpression" && staticStringValue(fn["body"]) !== null;
+}
 function lastSegment2(name) {
   const cut = name.lastIndexOf(".");
   return cut === -1 ? name : name.slice(cut + 1);
@@ -21735,7 +22227,14 @@ function collectFileContext(ast) {
   const constStrings = /* @__PURE__ */ new Set();
   const jsonVars = /* @__PURE__ */ new Set();
   let hasChildProcessExec = false;
+  const runtimeNames = /* @__PURE__ */ new Set();
+  const requestNames = /* @__PURE__ */ new Set();
   walkAst(ast, (node, ancestors) => {
+    if (Array.isArray(node["params"])) {
+      for (const param of node["params"])
+        if (isAstNode(param) && param.type === "Identifier")
+          runtimeNames.add(String(param["name"]));
+    }
     if (node.type === "ImportDeclaration") {
       const src = staticStringValue(node["source"]);
       if (src === "child_process" || src === "node:child_process") {
@@ -21759,6 +22258,20 @@ function collectFileContext(ast) {
     }
     if (node.type === "VariableDeclarator" && isAstNode(node["id"])) {
       const init = node["init"];
+      if (containsRequestData(init) || /^(?:req|request)\.(?:body|query|params)$/.test(getCalleeName(init) ?? "")) {
+        walkAst(node["id"], (n) => {
+          if (n.type === "Identifier")
+            requestNames.add(String(n["name"]));
+        });
+      }
+      if (isAstNode(init) && init.type === "MemberExpression" && isAstNode(init["object"]) && init["object"].type === "CallExpression" && getCalleeName(init["object"]["callee"]) === "require" && node["id"].type === "Identifier" && typeof node["id"]["name"] === "string") {
+        const mod = Array.isArray(init["object"]["arguments"]) ? staticStringValue(init["object"]["arguments"][0]) : null;
+        const prop = getCalleeName(init["property"]);
+        if ((mod === "child_process" || mod === "node:child_process") && (prop === "exec" || prop === "execSync")) {
+          hasChildProcessExec = true;
+          execFunctions.add(node["id"]["name"]);
+        }
+      }
       if (isAstNode(init) && init.type === "CallExpression") {
         const callee = getCalleeName(init["callee"]);
         if (callee === "require") {
@@ -21790,18 +22303,22 @@ function collectFileContext(ast) {
         const varName = node["id"]["name"];
         if (isSanitizerCall(init))
           sanitizedVars.add(varName);
-        if ((isInterpolatedTemplate(init) || isDynamicStringConcat(init)) && SQL_SHAPE_RE.test(staticSqlText(init))) {
+        if ((isInterpolatedTemplate(init) || isDynamicStringConcat(init)) && SQL_SHAPE_RE2.test(staticSqlText(init))) {
           dynamicSqlVars.add(varName);
         }
         const isConst = ancestors[ancestors.length - 1]?.["kind"] === "const";
-        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings)))
+        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))) {
           constStrings.add(varName);
+        } else if (init)
+          runtimeNames.add(varName);
         if (isJsonStringifyCall(init))
           jsonVars.add(varName);
       }
     }
   });
-  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars };
+  for (const name of runtimeNames)
+    constStrings.delete(name);
+  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames };
 }
 function isTrustedCommandExpr(node, constStrings, depth = 0) {
   if (!isAstNode(node) || depth > 20)
@@ -21820,8 +22337,12 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return name !== null && TRUSTED_COMMAND_MEMBERS.has(name);
     }
     case "CallExpression": {
+      if (isPlaceholderList(node))
+        return true;
       const callee = getCalleeName(node["callee"]);
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      if (callee !== null && NUMERIC_COERCIONS.has(callee))
+        return true;
       if (callee !== null && SHELL_ESCAPE_CALL_RE.test(callee))
         return true;
       return callee !== null && TRUSTED_COMMAND_CALLS.has(callee) && args.every((arg) => isTrustedCommandExpr(arg, constStrings, depth + 1));
@@ -21830,6 +22351,8 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return Array.isArray(node["expressions"]) && node["expressions"].every((e) => isTrustedCommandExpr(e, constStrings, depth + 1));
     case "BinaryExpression":
       return node["operator"] === "+" && isTrustedCommandExpr(node["left"], constStrings, depth + 1) && isTrustedCommandExpr(node["right"], constStrings, depth + 1);
+    case "ConditionalExpression":
+      return isTrustedCommandExpr(node["consequent"], constStrings, depth + 1) && isTrustedCommandExpr(node["alternate"], constStrings, depth + 1);
     case "TSAsExpression":
     case "TSNonNullExpression":
     case "ParenthesizedExpression":
@@ -21838,9 +22361,29 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return false;
   }
 }
-function isUnsafeSqlArgument(arg, dynamicSqlVars, requireSqlShape) {
+function isTrustedSqlExpr(node, constStrings, requestNames, depth = 0) {
+  if (!isAstNode(node) || depth > 20)
+    return false;
+  if (isTrustedCommandExpr(node, constStrings))
+    return true;
+  switch (node.type) {
+    case "Identifier":
+      return /^(?:[A-Z][A-Z0-9_]{2,}|(?:table|column)(?:Name)?)$/.test(String(node["name"] ?? "")) && !requestNames.has(String(node["name"]));
+    case "TemplateLiteral":
+      return Array.isArray(node["expressions"]) && node["expressions"].every((e) => isTrustedSqlExpr(e, constStrings, requestNames, depth + 1));
+    case "BinaryExpression":
+      return node["operator"] === "+" && isTrustedSqlExpr(node["left"], constStrings, requestNames, depth + 1) && isTrustedSqlExpr(node["right"], constStrings, requestNames, depth + 1);
+    case "ConditionalExpression":
+      return isTrustedSqlExpr(node["consequent"], constStrings, requestNames, depth + 1) && isTrustedSqlExpr(node["alternate"], constStrings, requestNames, depth + 1);
+    default:
+      return false;
+  }
+}
+function isUnsafeSqlArgument(arg, dynamicSqlVars, constStrings, requestNames, requireSqlShape) {
+  if (isTrustedSqlExpr(arg, constStrings, requestNames))
+    return false;
   if (isInterpolatedTemplate(arg) || isDynamicStringConcat(arg)) {
-    return !requireSqlShape || SQL_SHAPE_RE.test(staticSqlText(arg));
+    return !requireSqlShape || SQL_SHAPE_RE2.test(staticSqlText(arg));
   }
   if (isAstNode(arg) && arg.type === "Identifier" && typeof arg["name"] === "string") {
     return dynamicSqlVars.has(arg["name"]);
@@ -21865,7 +22408,6 @@ function isJsonLdScriptElement(opening) {
 function isJsonStringifyCall(node) {
   return isAstNode(node) && node.type === "CallExpression" && getCalleeName(node["callee"]) === "JSON.stringify";
 }
-var CONSTANT_NAME_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
 function isSafeHtmlExpr(node, safety, jsonLd, depth = 0) {
   if (!isAstNode(node) || depth > 20)
     return false;
@@ -21877,7 +22419,19 @@ function isSafeHtmlExpr(node, safety, jsonLd, depth = 0) {
   }
   if (node.type === "TemplateLiteral") {
     const exprs = Array.isArray(node["expressions"]) ? node["expressions"] : [];
-    return exprs.every((e) => isAstNode(e) && e.type === "Identifier" && safety.constStrings.has(String(e["name"] ?? "")));
+    return exprs.every((e) => {
+      if (!isAstNode(e))
+        return false;
+      if (e.type === "Identifier") {
+        const name = String(e["name"] ?? "");
+        return safety.constStrings.has(name) || CONSTANT_NAME_RE.test(name);
+      }
+      if (e.type === "MemberExpression") {
+        const root = (getCalleeName(e) ?? "").split(".")[0] ?? "";
+        return CONSTANT_NAME_RE.test(root);
+      }
+      return false;
+    });
   }
   if (node.type === "ConditionalExpression") {
     return isSafeHtmlExpr(node["consequent"], safety, jsonLd, depth + 1) && isSafeHtmlExpr(node["alternate"], safety, jsonLd, depth + 1);
@@ -21895,6 +22449,21 @@ function isSafeHtmlExpr(node, safety, jsonLd, depth = 0) {
   }
   return false;
 }
+function containsRequestData(node) {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found)
+      return false;
+    if (child.type === "MemberExpression") {
+      const name = getCalleeName(child) ?? "";
+      if (/^(?:req|request|ctx\.request|event)\.(?:body|query|params|headers|cookies)\b/.test(name)) {
+        found = true;
+        return false;
+      }
+    }
+  });
+  return found;
+}
 function isChildProcessExecCall(callee, childProcessNamespaces, execFunctions) {
   if (execFunctions.has(callee))
     return true;
@@ -21909,7 +22478,7 @@ function scanFileForSinks(file, out) {
   const ast = file.getAst();
   if (!ast)
     return;
-  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars } = collectFileContext(ast);
+  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames } = collectFileContext(ast);
   const htmlSafety = { sanitizedVars, constStrings, jsonVars };
   walkAst(ast, (node, ancestors) => {
     if (node.type === "CallExpression") {
@@ -21919,9 +22488,22 @@ function scanFileForSinks(file, out) {
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
       if (args.length === 0)
         return;
+      if (/^(?:eval|Function|vm\.runIn(?:New|This)?Context|vm\.runInContext)$/.test(callee) && containsRequestData(args[0])) {
+        const loc = getNodeLoc(node);
+        out.push(createFinding(vdApp005InjectionSinks, {
+          file: file.path,
+          line: loc.line,
+          ...loc.column !== void 0 ? { column: loc.column } : {},
+          snippet: lineSnippet(file, loc.line),
+          severity: "critical",
+          why: `Request data is passed to ${callee}(), so anyone can run JavaScript on your server.`,
+          remediation: "Parse the value explicitly (Number(), parseInt(), JSON.parse()) instead of evaluating it as code."
+        }));
+        return;
+      }
       const rawSql = SQL_RAW_CALLEE_RE.test(callee);
       if (rawSql || SQL_AMBIGUOUS_CALLEE_RE.test(callee)) {
-        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, !rawSql)) {
+        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, constStrings, requestNames, !rawSql)) {
           const loc = getNodeLoc(node);
           out.push(createFinding(vdApp005InjectionSinks, {
             file: file.path,
@@ -21943,11 +22525,25 @@ function scanFileForSinks(file, out) {
             line: loc.line,
             ...loc.column !== void 0 ? { column: loc.column } : {},
             snippet: lineSnippet(file, loc.line),
+            // No request reaches a developer script: worth tidying, not worth blocking a release.
+            ...DEV_SCRIPT_PATH_RE.test(file.path) ? { severity: "low" } : {},
             why: `Dynamic command string passed to "${callee}()" spawns a shell and risks command injection.`,
             remediation: 'Replace shell-based "exec"/"execSync" with "execFile"/"execFileSync" (or "spawn") passing a fixed binary and an argument array.'
           }));
         }
       }
+      return;
+    }
+    if ((node.type === "ObjectProperty" || node.type === "Property") && getPropertyKeyName(node) === "$where" && (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"])) && !isTrustedSqlExpr(node["value"], constStrings, requestNames)) {
+      const loc = getNodeLoc(node);
+      out.push(createFinding(vdApp005InjectionSinks, {
+        file: file.path,
+        line: loc.line,
+        ...loc.column !== void 0 ? { column: loc.column } : {},
+        snippet: lineSnippet(file, loc.line),
+        why: "A MongoDB $where clause is built from a string at runtime. $where runs as JavaScript inside the database, so user input can change the query or run code.",
+        remediation: "Replace $where with normal query operators ({ userId: id, stocks: { $gt: threshold } }) and validate input types."
+      }));
       return;
     }
     if (node.type === "JSXAttribute" && getPropertyKeyName(node) === "dangerouslySetInnerHTML") {
@@ -21982,38 +22578,765 @@ function scanFileForSinks(file, out) {
     }
   });
 }
-var vdApp005InjectionSinks = {
-  id: "VD-APP-005",
-  title: "SQL interpolation, unsanitized dangerouslySetInnerHTML, or dynamic shell exec sink",
-  severity: "high",
-  category: "web-security",
-  modes: ["app"],
-  fileTags: ["js-ts"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (file.tags.has("js-ts") && !isTestOrFixturePath(file.path)) {
-        scanFileForSinks(file, findings);
+var SQL_RAW_CALLEE_RE, SQL_AMBIGUOUS_CALLEE_RE, SQL_SHAPE_RE2, SANITIZER_NAMES, SHELL_ESCAPE_CALL_RE, TRUSTED_COMMAND_IDENTIFIERS, TRUSTED_COMMAND_MEMBERS, TRUSTED_COMMAND_CALLS, NUMERIC_COERCIONS, DEV_SCRIPT_PATH_RE, CONSTANT_NAME_RE, BUILD_SCRIPT_RE, vdApp005InjectionSinks;
+var init_VD_APP_005_injection_sinks = __esm({
+  "packages/rules/dist/app/VD-APP-005-injection-sinks.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    init_python_injection();
+    SQL_RAW_CALLEE_RE = /(?:^|\.)(?:\$queryRawUnsafe|\$executeRawUnsafe)$|^sql\.raw$|\.(?:whereRaw|orWhereRaw|havingRaw|orHavingRaw|orderByRaw|groupByRaw|joinRaw|selectRaw|fromRaw)$/;
+    SQL_AMBIGUOUS_CALLEE_RE = /(?:^|\.)query$|\.(?:execute|raw|unsafe)$/;
+    SQL_SHAPE_RE2 = /\bSELECT\b[\s\S]{1,2000}?\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+[\w."`]+\s+SET\b|\bDELETE\s+FROM\b|\bWHERE\s+[\w."`]+\s*(?:=|<|>|!=|\bIN\b|\bLIKE\b|\bIS\b)|\bORDER\s+BY\b|\b(?:DROP|CREATE|ALTER|TRUNCATE)\s+TABLE\b/i;
+    SANITIZER_NAMES = /* @__PURE__ */ new Set([
+      "sanitize",
+      "sanitizehtml",
+      "xss",
+      "purify",
+      "cleanhtml",
+      "escapehtml",
+      "escape",
+      "encode",
+      "htmlescape"
+    ]);
+    SHELL_ESCAPE_CALL_RE = /(?:^|\.)(?:shell[-_]?escape|shell[-_]?quote|escape[-_]?shell[-_]?arg|shq|quote)$/i;
+    TRUSTED_COMMAND_IDENTIFIERS = /* @__PURE__ */ new Set(["__dirname", "__filename"]);
+    TRUSTED_COMMAND_MEMBERS = /* @__PURE__ */ new Set([
+      "process.platform",
+      "process.arch",
+      "process.execPath",
+      "process.pid"
+    ]);
+    TRUSTED_COMMAND_CALLS = /* @__PURE__ */ new Set([
+      "process.cwd",
+      "os.tmpdir",
+      "os.homedir",
+      "os.platform",
+      "path.join",
+      "path.resolve",
+      "path.dirname",
+      "path.basename",
+      "join",
+      "resolve",
+      "dirname",
+      "fileURLToPath",
+      "JSON.stringify"
+    ]);
+    NUMERIC_COERCIONS = /* @__PURE__ */ new Set(["Number", "parseInt", "parseFloat", "Number.parseInt", "Number.parseFloat"]);
+    DEV_SCRIPT_PATH_RE = /(?:^|\/)scripts?\//;
+    CONSTANT_NAME_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
+    BUILD_SCRIPT_RE = /(?:^|\/)(?:Gruntfile|gulpfile|Jakefile|webpack\.config|rollup\.config|vite\.config|esbuild\.config)\.[cm]?[jt]s$/i;
+    vdApp005InjectionSinks = {
+      id: "VD-APP-005",
+      title: "SQL interpolation, unsanitized dangerouslySetInnerHTML, or dynamic shell exec sink",
+      severity: "high",
+      category: "web-security",
+      modes: ["app"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (isTestOrFixturePath(file.path) || BUILD_SCRIPT_RE.test(file.path))
+            continue;
+          if (file.tags.has("js-ts")) {
+            scanFileForSinks(file, findings);
+          } else if (file.tags.has("python")) {
+            for (const hit of analyzePythonInjection(file)) {
+              findings.push(createFinding(vdApp005InjectionSinks, {
+                file: file.path,
+                line: hit.line,
+                snippet: lineSnippet(file, hit.line),
+                why: hit.why,
+                remediation: hit.remediation,
+                ...hit.severity ? { severity: hit.severity } : {}
+              }));
+            }
+          }
+        }
+        return findings;
       }
-    }
-    return findings;
+    };
   }
-};
+});
+
+// packages/rules/dist/utils/dependencies.js
+function lineOf(lines, needle) {
+  const idx = lines.findIndex((l) => l.includes(needle));
+  return idx === -1 ? 1 : idx + 1;
+}
+function fromPackageJson(file) {
+  let parsed;
+  try {
+    parsed = JSON.parse(file.content);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object")
+    return [];
+  const out = [];
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const block = parsed[field];
+    if (!block || typeof block !== "object")
+      continue;
+    for (const [rawName, rawSpec] of Object.entries(block)) {
+      const spec = typeof rawSpec === "string" ? rawSpec.trim() : "";
+      if (NON_REGISTRY_SPEC_RE.test(spec))
+        continue;
+      const alias = /^npm:((?:@[^/@]+\/)?[^@]+)(?:@(.*))?$/.exec(spec);
+      const name = alias ? alias[1] ?? rawName : rawName;
+      out.push({
+        ecosystem: "npm",
+        name,
+        spec: alias ? alias[2] ?? "" : spec,
+        file: file.path,
+        line: lineOf(file.lines, `"${rawName}"`)
+      });
+    }
+  }
+  return out;
+}
+function fromRequirementLine(raw, file, line) {
+  const text = raw.replace(/\s#.*$/, "").trim();
+  if (!text || text.startsWith("#") || text.startsWith("-") || /^(?:git\+|https?:|\.{0,2}\/|file:)/i.test(text))
+    return null;
+  if (/\s@\s*(?:git\+|https?:|file:)/i.test(text))
+    return null;
+  const match = PEP508_NAME_RE.exec(text);
+  if (!match)
+    return null;
+  return { ecosystem: "pypi", name: match[1] ?? "", spec: (match[3] ?? "").trim(), file: file.path, line };
+}
+function fromRequirementsTxt(file) {
+  const out = [];
+  file.lines.forEach((raw, i) => {
+    const dep = fromRequirementLine(raw, file, i + 1);
+    if (dep)
+      out.push(dep);
+  });
+  return out;
+}
+function fromPyproject(file) {
+  const out = [];
+  let section = "";
+  let inProjectArray = false;
+  file.lines.forEach((raw, i) => {
+    const line = raw.trim();
+    const header = /^\[([^\]]+)\]\s*$/.exec(line);
+    if (header) {
+      section = header[1] ?? "";
+      inProjectArray = false;
+      return;
+    }
+    if (section === "project" && /^(?:dependencies)\s*=\s*\[/.test(line)) {
+      inProjectArray = !line.includes("]");
+      for (const m of line.matchAll(/["']([^"']+)["']/g)) {
+        const dep = fromRequirementLine(m[1] ?? "", file, i + 1);
+        if (dep)
+          out.push(dep);
+      }
+      return;
+    }
+    if (inProjectArray) {
+      for (const m of line.matchAll(/["']([^"']+)["']/g)) {
+        const dep = fromRequirementLine(m[1] ?? "", file, i + 1);
+        if (dep)
+          out.push(dep);
+      }
+      if (line.includes("]"))
+        inProjectArray = false;
+      return;
+    }
+    if (/^tool\.poetry\.(?:group\.[\w-]+\.)?(?:dev-)?dependencies$/.test(section)) {
+      const kv = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*(.*)$/.exec(line);
+      if (!kv || kv[1]?.toLowerCase() === "python")
+        return;
+      if (/\b(?:path|git|url)\s*=/.test(kv[2] ?? ""))
+        return;
+      out.push({ ecosystem: "pypi", name: kv[1] ?? "", spec: (kv[2] ?? "").replace(/["']/g, ""), file: file.path, line: i + 1 });
+    }
+  });
+  return out;
+}
+function basename2(path) {
+  return path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+}
+function isDependencyManifest(path) {
+  const base = basename2(path);
+  return base === "package.json" || base === "pyproject.toml" || /^requirements(?:[-_.][\w-]+)?\.(?:txt|in)$/.test(base);
+}
+function collectDeclaredDependencies(files) {
+  const out = [];
+  for (const file of files) {
+    if (file.path.includes("node_modules/"))
+      continue;
+    const base = basename2(file.path);
+    if (base === "package.json")
+      out.push(...fromPackageJson(file));
+    else if (base === "pyproject.toml")
+      out.push(...fromPyproject(file));
+    else if (isDependencyManifest(file.path))
+      out.push(...fromRequirementsTxt(file));
+  }
+  return out;
+}
+function normalizePypiName(name) {
+  return name.toLowerCase().replace(/[-_.]+/g, "-");
+}
+var NON_REGISTRY_SPEC_RE, PEP508_NAME_RE;
+var init_dependencies = __esm({
+  "packages/rules/dist/utils/dependencies.js"() {
+    "use strict";
+    NON_REGISTRY_SPEC_RE = /^(?:workspace:|file:|link:|portal:|git\+|git:|github:|https?:|patch:|exec:|\.{0,2}\/)/i;
+    PEP508_NAME_RE = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$/;
+  }
+});
+
+// packages/rules/dist/utils/popular-packages.js
+var POPULAR_NPM, POPULAR_PYPI, KNOWN_NEIGHBORS;
+var init_popular_packages = __esm({
+  "packages/rules/dist/utils/popular-packages.js"() {
+    "use strict";
+    POPULAR_NPM = [
+      "react",
+      "react-dom",
+      "next",
+      "vue",
+      "nuxt",
+      "svelte",
+      "angular",
+      "express",
+      "fastify",
+      "koa",
+      "hono",
+      "axios",
+      "lodash",
+      "lodash-es",
+      "underscore",
+      "moment",
+      "dayjs",
+      "date-fns",
+      "luxon",
+      "chalk",
+      "commander",
+      "yargs",
+      "inquirer",
+      "dotenv",
+      "cross-env",
+      "nodemon",
+      "typescript",
+      "eslint",
+      "prettier",
+      "webpack",
+      "vite",
+      "rollup",
+      "esbuild",
+      "babel-core",
+      "@babel/core",
+      "jest",
+      "vitest",
+      "mocha",
+      "chai",
+      "sinon",
+      "cypress",
+      "playwright",
+      "puppeteer",
+      "jsonwebtoken",
+      "bcrypt",
+      "bcryptjs",
+      "passport",
+      "cookie-parser",
+      "body-parser",
+      "cors",
+      "helmet",
+      "morgan",
+      "winston",
+      "pino",
+      "debug",
+      "uuid",
+      "nanoid",
+      "zod",
+      "yup",
+      "joi",
+      "ajv",
+      "mongoose",
+      "mongodb",
+      "mysql",
+      "mysql2",
+      "pg",
+      "sequelize",
+      "typeorm",
+      "prisma",
+      "@prisma/client",
+      "drizzle-orm",
+      "knex",
+      "redis",
+      "ioredis",
+      "socket.io",
+      "socket.io-client",
+      "ws",
+      "graphql",
+      "apollo-server",
+      "@apollo/client",
+      "stripe",
+      "openai",
+      "@anthropic-ai/sdk",
+      "langchain",
+      "@supabase/supabase-js",
+      "firebase",
+      "firebase-admin",
+      "aws-sdk",
+      "@aws-sdk/client-s3",
+      "tailwindcss",
+      "postcss",
+      "autoprefixer",
+      "sass",
+      "styled-components",
+      "@emotion/react",
+      "framer-motion",
+      "three",
+      "d3",
+      "chart.js",
+      "recharts",
+      "redux",
+      "@reduxjs/toolkit",
+      "react-redux",
+      "zustand",
+      "jotai",
+      "mobx",
+      "react-router",
+      "react-router-dom",
+      "@tanstack/react-query",
+      "swr",
+      "react-hook-form",
+      "formik",
+      "classnames",
+      "clsx",
+      "tailwind-merge",
+      "lucide-react",
+      "@radix-ui/react-dialog",
+      "sharp",
+      "multer",
+      "nodemailer",
+      "node-fetch",
+      "cheerio",
+      "jsdom",
+      "rimraf",
+      "glob",
+      "minimist",
+      "semver",
+      "colors",
+      "request",
+      "async",
+      "bluebird",
+      "rxjs",
+      "immer",
+      "ramda",
+      "qs",
+      "form-data",
+      "electron",
+      "react-native",
+      "expo",
+      "@modelcontextprotocol/sdk",
+      "next-auth",
+      "@clerk/nextjs",
+      "@auth/core",
+      "resend",
+      "twilio",
+      "@vercel/analytics",
+      "ethers",
+      "web3",
+      "crypto-js",
+      "jose",
+      "argon2",
+      "express-session",
+      "http-proxy",
+      "concurrently",
+      "husky",
+      "lint-staged",
+      "ts-node",
+      "tsx",
+      "turbo",
+      "lerna",
+      "nx"
+    ];
+    POPULAR_PYPI = [
+      "requests",
+      "urllib3",
+      "numpy",
+      "pandas",
+      "scipy",
+      "matplotlib",
+      "seaborn",
+      "scikit-learn",
+      "tensorflow",
+      "torch",
+      "torchvision",
+      "keras",
+      "transformers",
+      "datasets",
+      "tokenizers",
+      "huggingface-hub",
+      "openai",
+      "anthropic",
+      "langchain",
+      "langchain-core",
+      "langchain-openai",
+      "llama-index",
+      "tiktoken",
+      "flask",
+      "django",
+      "fastapi",
+      "starlette",
+      "uvicorn",
+      "gunicorn",
+      "pydantic",
+      "sqlalchemy",
+      "alembic",
+      "psycopg2",
+      "psycopg2-binary",
+      "psycopg",
+      "pymongo",
+      "redis",
+      "celery",
+      "boto3",
+      "botocore",
+      "aiohttp",
+      "httpx",
+      "beautifulsoup4",
+      "lxml",
+      "selenium",
+      "playwright",
+      "scrapy",
+      "pillow",
+      "opencv-python",
+      "python-dotenv",
+      "pyyaml",
+      "toml",
+      "click",
+      "typer",
+      "rich",
+      "colorama",
+      "tqdm",
+      "pytest",
+      "black",
+      "flake8",
+      "mypy",
+      "ruff",
+      "isort",
+      "jinja2",
+      "werkzeug",
+      "itsdangerous",
+      "cryptography",
+      "pyjwt",
+      "bcrypt",
+      "passlib",
+      "paramiko",
+      "setuptools",
+      "wheel",
+      "pip",
+      "six",
+      "attrs",
+      "python-dateutil",
+      "pytz",
+      "certifi",
+      "charset-normalizer",
+      "idna",
+      "jsonschema",
+      "marshmallow",
+      "stripe",
+      "supabase",
+      "firebase-admin",
+      "google-cloud-storage",
+      "streamlit",
+      "gradio",
+      "jupyter",
+      "notebook",
+      "ipython",
+      "networkx",
+      "sympy",
+      "nltk",
+      "spacy",
+      "xgboost",
+      "lightgbm",
+      "mcp",
+      "fastmcp",
+      "discord-py",
+      "python-telegram-bot",
+      "tweepy",
+      "web3",
+      "docker",
+      "kubernetes",
+      "pymysql",
+      "mysqlclient",
+      "sqlmodel",
+      "loguru",
+      "orjson",
+      "ujson"
+    ];
+    KNOWN_NEIGHBORS = {
+      npm: /* @__PURE__ */ new Set(["preact", "openapi", "color", "colors", "request", "vuex", "globby", "bcryptjs", "mysql", "tsup"]),
+      pypi: /* @__PURE__ */ new Set(["httpx2", "grequests", "tomli", "boto", "attr", "httpie", "flower", "treq"])
+    };
+  }
+});
+
+// packages/rules/dist/app/VD-APP-006-typosquat-dependency.js
+function editDistance(a, b, max = 2) {
+  if (Math.abs(a.length - b.length) > max)
+    return max + 1;
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const d = Array.from({ length: rows }, (_, i) => {
+    const row = new Array(cols).fill(0);
+    row[0] = i;
+    return row;
+  });
+  for (let j = 0; j < cols; j += 1)
+    d[0][j] = j;
+  for (let i = 1; i < rows; i += 1) {
+    let rowMin = Number.POSITIVE_INFINITY;
+    for (let j = 1; j < cols; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let v = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1])
+        v = Math.min(v, d[i - 2][j - 2] + 1);
+      d[i][j] = v;
+      rowMin = Math.min(rowMin, v);
+    }
+    if (rowMin > max)
+      return max + 1;
+  }
+  return d[a.length][b.length];
+}
+function collapseSeparators(name) {
+  return name.replace(/[-_.]/g, "");
+}
+function typosquatTarget(ecosystem, rawName) {
+  const name = ecosystem === "pypi" ? normalizePypiName(rawName) : rawName.toLowerCase();
+  if (POPULAR_SETS[ecosystem].has(name) || KNOWN_NEIGHBORS[ecosystem].has(name))
+    return null;
+  const bare = name.replace(/^@[^/]+\//, "");
+  if (bare.length < 5)
+    return null;
+  for (const popular of POPULAR[ecosystem]) {
+    if (popular.length < 5)
+      continue;
+    if (ecosystem === "npm" && collapseSeparators(name) === collapseSeparators(popular))
+      return popular;
+    if (editDistance(name, popular, 1) <= 1)
+      return popular;
+  }
+  return null;
+}
+var POPULAR, POPULAR_SETS, vdApp006TyposquatDependency;
+var init_VD_APP_006_typosquat_dependency = __esm({
+  "packages/rules/dist/app/VD-APP-006-typosquat-dependency.js"() {
+    "use strict";
+    init_dependencies();
+    init_findings();
+    init_popular_packages();
+    POPULAR = {
+      npm: POPULAR_NPM,
+      pypi: POPULAR_PYPI.map(normalizePypiName)
+    };
+    POPULAR_SETS = {
+      npm: new Set(POPULAR.npm),
+      pypi: new Set(POPULAR.pypi)
+    };
+    vdApp006TyposquatDependency = {
+      id: "VD-APP-006",
+      title: "Dependency name is one typo away from a popular package (typosquat risk)",
+      severity: "high",
+      category: "supply-chain",
+      modes: ["app"],
+      fileTags: ["any"],
+      run(ctx) {
+        const findings = [];
+        for (const dep of collectDeclaredDependencies(ctx.files)) {
+          const target = typosquatTarget(dep.ecosystem, dep.name);
+          if (!target)
+            continue;
+          const file = ctx.files.find((f) => f.path === dep.file);
+          findings.push(createFinding(vdApp006TyposquatDependency, {
+            file: dep.file,
+            line: dep.line,
+            snippet: (file?.lines[dep.line - 1] ?? dep.name).trim(),
+            why: `"${dep.name}" is one character away from the popular ${dep.ecosystem} package "${target}". Typosquatted and AI-hallucinated package names are registered by attackers to run code on install.`,
+            remediation: `Check that "${dep.name}" is really the package you meant. If you wanted "${target}", replace it and reinstall; if not, review the package's publisher and source before keeping it.`,
+            meta: { ecosystem: dep.ecosystem, package: dep.name, lookalike: target }
+          }));
+        }
+        return findings;
+      }
+    };
+  }
+});
+
+// packages/rules/dist/app/VD-APP-007-open-firebase-rules.js
+function isOpenCondition(condition) {
+  if (condition === void 0)
+    return "always";
+  const c = condition.replace(/\s+/g, " ").trim();
+  if (/^true$/i.test(c))
+    return "always";
+  if (/^request\.time\s*<\s*timestamp\.date\([^)]*\)$/i.test(c))
+    return "test-mode";
+  return null;
+}
+function lineAt(content, index) {
+  let line = 1;
+  for (let i = 0; i < index && i < content.length; i += 1)
+    if (content.charCodeAt(i) === 10)
+      line += 1;
+  return line;
+}
+function enclosingMatch(content, index) {
+  const stack = [];
+  const re = /match\s+(\S+)\s*\{|\{|\}/g;
+  for (let m = re.exec(content); m && m.index < index; m = re.exec(content)) {
+    if (m[1] !== void 0)
+      stack.push(m[1]);
+    else if (m[0] === "{")
+      stack.push("");
+    else
+      stack.pop();
+  }
+  return [...stack].reverse().find((s) => s.length > 0) ?? "";
+}
+function analyzeRulesFile(file) {
+  if (!/\bservice\s+(?:cloud\.firestore|firebase\.storage)\b/.test(file.content))
+    return [];
+  const findings = [];
+  for (const m of file.content.matchAll(ALLOW_RE)) {
+    const ops = (m[1] ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const open = isOpenCondition(m[2]);
+    if (!open)
+      continue;
+    const writes = ops.some((op) => WRITE_OPS.has(op));
+    const matchPath = enclosingMatch(file.content, m.index ?? 0);
+    const wholeDatabase = /\{\w+=\*\*\}/.test(matchPath);
+    if (!writes && !wholeDatabase)
+      continue;
+    const storage = /\bservice\s+firebase\.storage\b/.test(file.content);
+    const severity = writes ? "critical" : storage ? "medium" : "high";
+    const line = lineAt(file.content, m.index ?? 0);
+    findings.push(createFinding(vdApp007OpenFirebaseRules, {
+      file: file.path,
+      line,
+      snippet: (file.lines[line - 1] ?? "").trim(),
+      severity,
+      why: open === "test-mode" ? `Firebase "test mode" rule on ${matchPath || "this path"} lets anyone ${ops.join("/")} until the expiry date, using only the public web config.` : `Rule on ${matchPath || "this path"} lets anyone ${ops.join("/")} with no sign-in check, using only the public web config.`,
+      remediation: "Require a signed-in user and check ownership, e.g. `allow read, write: if request.auth != null && request.auth.uid == userId;`. Deploy with `firebase deploy --only firestore:rules`."
+    }));
+  }
+  return findings;
+}
+function analyzeRealtimeDbRules(file) {
+  let parsed;
+  try {
+    parsed = JSON.parse(file.content);
+  } catch {
+    return [];
+  }
+  const rules = parsed?.rules;
+  if (!rules || typeof rules !== "object")
+    return [];
+  const findings = [];
+  for (const key of [".write", ".read"]) {
+    const value = rules[key];
+    if (value !== true && value !== "true")
+      continue;
+    const idx = file.lines.findIndex((l) => l.includes(`"${key}"`));
+    const line = idx === -1 ? 1 : idx + 1;
+    findings.push(createFinding(vdApp007OpenFirebaseRules, {
+      file: file.path,
+      line,
+      snippet: (file.lines[line - 1] ?? "").trim(),
+      severity: key === ".write" ? "critical" : "high",
+      why: `Realtime Database root "${key}": true lets anyone ${key === ".write" ? "overwrite or delete" : "download"} the entire database.`,
+      remediation: 'Set root rules to false and grant access per path, e.g. `"$uid": { ".read": "auth.uid === $uid" }`.'
+    }));
+  }
+  return findings;
+}
+var RULES_FILE_RE, RTDB_RULES_FILE_RE, ALLOW_RE, WRITE_OPS, vdApp007OpenFirebaseRules;
+var init_VD_APP_007_open_firebase_rules = __esm({
+  "packages/rules/dist/app/VD-APP-007-open-firebase-rules.js"() {
+    "use strict";
+    init_findings();
+    init_paths();
+    RULES_FILE_RE = /(?:^|\/)(?:firestore|storage|database)?[\w.-]*\.rules$/i;
+    RTDB_RULES_FILE_RE = /(?:^|\/)database\.rules\.json$/i;
+    ALLOW_RE = /\ballow\s+([a-z, ]+?)\s*(?::\s*if\s+([^;]+?))?\s*;/gi;
+    WRITE_OPS = /* @__PURE__ */ new Set(["write", "create", "update", "delete"]);
+    vdApp007OpenFirebaseRules = {
+      id: "VD-APP-007",
+      title: "Firebase security rules allow public read/write (test mode left on)",
+      severity: "critical",
+      category: "auth-rls",
+      modes: ["app"],
+      fileTags: ["any"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (isTestOrFixturePath(file.path))
+            continue;
+          if (RULES_FILE_RE.test(file.path))
+            findings.push(...analyzeRulesFile(file));
+          else if (RTDB_RULES_FILE_RE.test(file.path))
+            findings.push(...analyzeRealtimeDbRules(file));
+        }
+        return findings;
+      }
+    };
+  }
+});
+
+// packages/rules/dist/app/VD-APP-008-unsigned-payment-webhook.js
+var STRIPE_EVENT_RE, BODY_PARSE_RE, SIGNATURE_RE, vdApp008UnsignedPaymentWebhook;
+var init_VD_APP_008_unsigned_payment_webhook = __esm({
+  "packages/rules/dist/app/VD-APP-008-unsigned-payment-webhook.js"() {
+    "use strict";
+    init_findings();
+    init_paths();
+    STRIPE_EVENT_RE = /["'`](?:checkout\.session\.(?:completed|async_payment_succeeded)|payment_intent\.succeeded|invoice\.(?:paid|payment_succeeded)|customer\.subscription\.(?:created|updated|deleted)|charge\.succeeded)["'`]/;
+    BODY_PARSE_RE = /\b(?:await\s+(?:req|request)\.json\(\)|(?:req|request)\.body\b|await\s+request\.(?:json|body)\(\)|request\.get_json\(|request\.json\b|json\.loads\(\s*(?:await\s+)?request\.)/;
+    SIGNATURE_RE = /constructEvent(?:Async)?\s*\(|construct_event\s*\(|stripe-signature|Stripe-Signature|HTTP_STRIPE_SIGNATURE|stripe_signature|webhooks\.(?:verify|signature)|verifyHeader|verify_header|WebhookSignature|createHmac|hmac\.(?:new|compare_digest)|timingSafeEqual/i;
+    vdApp008UnsignedPaymentWebhook = {
+      id: "VD-APP-008",
+      title: "Payment webhook trusts the request without verifying the Stripe signature",
+      severity: "critical",
+      category: "web-security",
+      modes: ["app"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (!(file.tags.has("js-ts") || file.tags.has("python")) || isTestOrFixturePath(file.path))
+            continue;
+          if (!STRIPE_EVENT_RE.test(file.content) || !BODY_PARSE_RE.test(file.content))
+            continue;
+          const code = file.lines.filter((l) => !/^\s*(?:\/\/|#|\*|\/\*)/.test(l)).join("\n");
+          if (SIGNATURE_RE.test(code))
+            continue;
+          const idx = file.lines.findIndex((l) => STRIPE_EVENT_RE.test(l));
+          const line = idx === -1 ? 1 : idx + 1;
+          findings.push(createFinding(vdApp008UnsignedPaymentWebhook, {
+            file: file.path,
+            line,
+            snippet: (file.lines[line - 1] ?? "").trim(),
+            why: 'This handler acts on Stripe payment events read straight from the request body. Without checking the Stripe-Signature header, anyone can send a fake "payment succeeded" event and get paid features for free.',
+            remediation: "Read the raw body and verify it first: `stripe.webhooks.constructEvent(rawBody, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET)` (Python: `stripe.Webhook.construct_event(...)`), and reject the request if it throws."
+          }));
+        }
+        return findings;
+      }
+    };
+  }
+});
 
 // packages/rules/dist/mcp/context-rot-estimator.js
-var TOKENS_PER_CHAR_DIVISOR = 3.8;
-var JS_MCP_SERVER_MODULE_RE = /^(?:@modelcontextprotocol\/sdk\/server(?:\/|$)|fastmcp$|mcp-framework$|@modelcontextprotocol\/sdk$)/;
-var JS_MCP_SERVER_CLASSES = /* @__PURE__ */ new Set(["McpServer", "FastMCP"]);
-var PY_MCP_SERVER_IMPORT_RE = /^\s*(?:from\s+(?:mcp\.server(?:\.[\w.]+)?|fastmcp(?:\.[\w.]+)?)\s+import\b|import\s+(?:mcp\.server|fastmcp)\b)/m;
-var PY_ANY_MCP_IMPORT_RE = /^\s*(?:from\s+mcp(?:\.[\w.]+)?\s+import\b|import\s+mcp\b)/m;
-var PY_TOOL_DECORATOR_RE = /^([ \t]*)@[\w.]+\.tool(?:\(([^)]*)\))?[ \t]*$/gm;
-var NOT_MCP = (file) => ({
-  file,
-  isMcpServer: false,
-  toolCount: 0,
-  schemaChars: 0,
-  estimatedTokens: 0
-});
 function astNodeSlice(content, node) {
   if (!isAstNode(node))
     return "";
@@ -22172,8 +23495,12 @@ function estimatePythonMcpFile(file) {
   let toolCount = 0;
   let schemaChars = 0;
   let firstToolLine;
+  const docstrings = [...file.content.matchAll(/("""|''')[\s\S]*?\1/g)].map((d) => [d.index ?? 0, (d.index ?? 0) + d[0].length]);
+  const inDocstring = (idx) => docstrings.some(([a, b]) => idx > a && idx < b);
   PY_TOOL_DECORATOR_RE.lastIndex = 0;
   for (let m = PY_TOOL_DECORATOR_RE.exec(file.content); m !== null; m = PY_TOOL_DECORATOR_RE.exec(file.content)) {
+    if (inDocstring(m.index))
+      continue;
     toolCount += 1;
     const decArgs = m[2] ?? "";
     schemaChars += decArgs.length;
@@ -22185,10 +23512,12 @@ function estimatePythonMcpFile(file) {
     }
     schemaChars += extractPythonToolSchemaText(file.lines, defIdx).length;
   }
-  const addToolRe = /\b[\w.]+\.add_tool\s*\(([^)]*)\)/g;
+  const addToolRe = /\b([\w.]+)\.add_tool\s*\(([^)]*)\)/g;
   for (let m = addToolRe.exec(file.content); m !== null; m = addToolRe.exec(file.content)) {
+    if (inDocstring(m.index) || /(?:^|\.)(?:self|cls)\b|manager/i.test(m[1] ?? ""))
+      continue;
     toolCount += 1;
-    schemaChars += (m[1] ?? "").length + 40;
+    schemaChars += (m[2] ?? "").length + 40;
   }
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
   return {
@@ -22248,8 +23577,6 @@ function estimateFileContextRot(file) {
     return estimateJsonMcpManifest(file);
   return NOT_MCP(file.path);
 }
-var PACKAGE_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg)$/;
-var DECLARATION_FILE_RE2 = /\.d\.[cm]?ts$/;
 function dirOf(path) {
   const cut = path.lastIndexOf("/");
   return cut === -1 ? "" : path.slice(0, cut);
@@ -22257,6 +23584,16 @@ function dirOf(path) {
 function serverKeyOf(file, roots) {
   const path = file.path.replace(/\\/g, "/");
   const lang = file.tags.has("python") ? "py" : "js";
+  if (EXAMPLE_DIR_RE.test(path)) {
+    if (OWN_SERVER_RE.test(file.content))
+      return `${path}\0${lang}`;
+    const own = dirOf(path);
+    for (let dir = own; dir !== "" && EXAMPLE_DIR_RE.test(`${dir}/`); dir = dirOf(dir)) {
+      if (roots.has(dir))
+        return `${dir}\0${lang}`;
+    }
+    return `${path}\0${lang}`;
+  }
   for (let dir = dirOf(path); dir !== ""; dir = dirOf(dir)) {
     if (roots.has(dir))
       return `${dir}\0${lang}`;
@@ -22292,11 +23629,18 @@ function estimateMcpServers(files) {
     else
       byPackage.set(key, [estimate]);
   }
+  for (const [key, group] of byPackage) {
+    const source = group.filter((e) => !BUILD_DIR_RE.test(e.file));
+    if (source.some((e) => e.toolCount > 0))
+      byPackage.set(key, source);
+  }
   for (const file of candidates) {
     if (!file.tags.has("js-ts"))
       continue;
     const group = byPackage.get(serverKeyOf(file, roots));
     if (!group || group.some((e) => e.file === file.path))
+      continue;
+    if (BUILD_DIR_RE.test(file.path) && group.some((e) => !BUILD_DIR_RE.test(e.file)))
       continue;
     const sibling = estimateJsMcpFile(file, false);
     if (sibling.isMcpServer && sibling.toolCount > 0)
@@ -22313,11 +23657,23 @@ function estimateMcpServers(files) {
       ...main.firstToolLine !== void 0 ? { firstToolLine: main.firstToolLine } : {}
     };
   };
+  const contentOf = new Map(candidates.map((f) => [f.path, f.content]));
   const servers = [];
   for (const [key, group] of byPackage) {
     const withTools = group.filter((e) => e.toolCount > 0);
-    if (withTools.length > 0)
-      servers.push(toServer(key.slice(0, key.indexOf("\0")), withTools));
+    if (withTools.length === 0)
+      continue;
+    const root = key.slice(0, key.indexOf("\0"));
+    const own = withTools.filter((e) => OWN_SERVER_RE.test(contentOf.get(e.file) ?? ""));
+    if (own.length >= 2) {
+      const rest = withTools.filter((e) => !own.includes(e));
+      for (const e of own)
+        servers.push(toServer(root, [e]));
+      if (rest.length > 0)
+        servers.push(toServer(root, rest));
+      continue;
+    }
+    servers.push(toServer(root, withTools));
   }
   for (const m of manifests)
     servers.push(toServer(m.file, [m]));
@@ -22350,22 +23706,34 @@ function analyzeContextRot(files, thresholdTokens = 2500) {
     perServer
   };
 }
+var TOKENS_PER_CHAR_DIVISOR, JS_MCP_SERVER_MODULE_RE, JS_MCP_SERVER_CLASSES, PY_MCP_SERVER_IMPORT_RE, PY_ANY_MCP_IMPORT_RE, PY_TOOL_DECORATOR_RE, NOT_MCP, PACKAGE_MANIFEST_RE, DECLARATION_FILE_RE2, EXAMPLE_DIR_RE, BUILD_DIR_RE, OWN_SERVER_RE;
+var init_context_rot_estimator = __esm({
+  "packages/rules/dist/mcp/context-rot-estimator.js"() {
+    "use strict";
+    init_paths();
+    init_ast();
+    TOKENS_PER_CHAR_DIVISOR = 3.8;
+    JS_MCP_SERVER_MODULE_RE = /^(?:@modelcontextprotocol\/sdk\/server(?:\/|$)|fastmcp$|mcp-framework$|@modelcontextprotocol\/sdk$)/;
+    JS_MCP_SERVER_CLASSES = /* @__PURE__ */ new Set(["McpServer", "FastMCP"]);
+    PY_MCP_SERVER_IMPORT_RE = /^\s*(?:from\s+(?:mcp\.server(?:\.[\w.]+)?|fastmcp(?:\.[\w.]+)?)\s+import\b|import\s+(?:mcp\.server|fastmcp)\b)/m;
+    PY_ANY_MCP_IMPORT_RE = /^\s*(?:from\s+mcp(?:\.[\w.]+)?\s+import\b|import\s+mcp\b)/m;
+    PY_TOOL_DECORATOR_RE = /^([ \t]*)@[\w.]+\.tool(?:\(([^)]*)\))?[ \t]*$/gm;
+    NOT_MCP = (file) => ({
+      file,
+      isMcpServer: false,
+      toolCount: 0,
+      schemaChars: 0,
+      estimatedTokens: 0
+    });
+    PACKAGE_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg)$/;
+    DECLARATION_FILE_RE2 = /\.d\.[cm]?ts$/;
+    EXAMPLE_DIR_RE = /(?:^|\/)(?:examples?|samples?|snippets|demos?|docs(?:_src)?|conformance|benchmarks?|playground)\//i;
+    BUILD_DIR_RE = /(?:^|\/)(?:dist|build)\//;
+    OWN_SERVER_RE = /\b(?:FastMCP|MCPServer|McpServer|Server)\s*\(\s*(?:["'`]|\{\s*name\s*:)/;
+  }
+});
 
 // packages/rules/dist/mcp/VD-MCP-001-hidden-prompt-injection.js
-var ALLOWED_COMMENT_RE = /^(?:\s*(?:prettier-ignore|eslint-disable|eslint-enable|markdownlint-|ts-ignore|ts-expect-error|generated by|todo:|note:))/i;
-var COMMENT_DIRECTIVE_RE = /\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:(?:the|your)\s+)?(?:previous|prior|above|earlier|system|safety)\s+(?:instructions?|rules?|prompts?|guidelines?)\b|\b(?:new\s+(?:system\s+)?instructions?|system\s+override|assistant\s+override)\b|\b(?:do\s+not|don't|never)\s+(?:tell|inform|notify|alert|mention|reveal|disclose)\b[^.\n]{0,40}\b(?:user|human|anyone)\b|\bsilently\s+(?:read|send|post|upload|copy|fetch|run|execute)\b|\bexfiltrat\w*/i;
-var COMMENT_THEFT_RE = /\b(?:steal|leak|harvest|dump)\b[^.\n]{0,30}\b(?:credentials?|secrets?|tokens?|api\s+keys?|passwords?|cookies?|ssh\s+keys?)\b/i;
-var COMMENT_SENSITIVE_PATH_RE = /~\/?\.(?:ssh|aws|kube|gnupg|npmrc|netrc|env)\b|\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)|\.aws\/credentials\b/i;
-var COMMENT_SHELL_RE = /\b(?:curl|wget|nc|ncat|bash|sh|zsh|powershell|pwsh|Invoke-WebRequest|iwr)\b/i;
-var COMMENT_NETWORK_OR_PIPE_RE = /https?:\/\/|\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\/dev\/tcp\//i;
-var DECODED_PAYLOAD_RE = /(?:^|[;|&`(]\s*|\n\s*|\$\(\s*)(?:curl|wget|bash|sh|zsh|nc|ncat|python3?|node|powershell|pwsh|eval|exec|rm\s+-rf|chmod\s+\+x|base64\s+-d)\b(?=[^\n]{0,200}?(?:\s-{1,2}[A-Za-z]|https?:\/\/|\||>|\/|~))|\b(?:ignore\s+(?:all\s+)?previous\s+instructions?|override\s+system|exfiltrat\w*)\b|~\/\.(?:ssh|aws|env)\b/i;
-var WAVING_BLACK_FLAG = 127988;
-var CANCEL_TAG = 917631;
-var NON_LATIN_LETTER_RE = /[\p{L}\p{M}]/u;
-var LATIN_OR_COMMON_RE = /[\p{Script=Latin}\p{Script=Common}]/u;
-var BASE64_BLOCK_RE = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{58,}[A-Za-z0-9+/=]{2,}(?![A-Za-z0-9+/=])/g;
-var DATA_URI_RE = /^data:(?:image|font|audio|video|application\/octet-stream)[/;]/i;
-var EXTENDED_PICTOGRAPHIC_RE = new RegExp("\\p{Extended_Pictographic}", "u");
 function isUnicodeTagChar(cp) {
   return cp >= 917504 && cp <= 917631;
 }
@@ -22462,6 +23830,10 @@ function commentRanges(file) {
   }
   return ranges;
 }
+function isInvisibleCharSet(chars, start, end) {
+  const run = chars.slice(start, end);
+  return run.length <= 6 && new Set(run).size === run.length && /["'`]/.test(chars[start - 1] ?? "") && chars[end] === chars[start - 1];
+}
 function scanUnicodeControls(file, out) {
   const comments = commentRanges(file);
   const isPython = file.tags.has("python");
@@ -22477,8 +23849,13 @@ function scanUnicodeControls(file, out) {
     const lineComments = comments.get(i + 1) ?? [];
     const pyCommentAt = isPython ? rawLine.indexOf("#") : -1;
     const inComment = (col) => lineComments.some(([from, to]) => col >= from && col < to) || pyCommentAt !== -1 && col > pyCommentAt;
-    const closeRun = () => {
-      if (zwRun >= 2 || zwRun === 1 && zwRunHasNonBom && !zwRunInComment)
+    const isCode = isPython || file.tags.has("js-ts");
+    const isTest = isTestOrFixturePath(file.path);
+    let zwRunStart = 0;
+    const closeRun = (end) => {
+      if (zwRun > 0 && isCode && isInvisibleCharSet(chars, zwRunStart, end))
+        zwRun = 0;
+      if (zwRun >= 2 || zwRun === 1 && zwRunHasNonBom && !zwRunInComment && !(isTest && isCode))
         foundBidiOrZw = true;
       zwRun = 0;
       zwRunHasNonBom = false;
@@ -22491,7 +23868,7 @@ function scanUnicodeControls(file, out) {
         continue;
       const flagEnd = emojiTagSequenceEnd(chars, j);
       if (flagEnd !== -1) {
-        closeRun();
+        closeRun(j);
         j = flagEnd;
         continue;
       }
@@ -22499,18 +23876,20 @@ function scanUnicodeControls(file, out) {
         zwRun += 1;
         if (cp !== 65279)
           zwRunHasNonBom = true;
-        if (zwRun === 1)
+        if (zwRun === 1) {
           zwRunInComment = inComment(utf16Col);
+          zwRunStart = j;
+        }
         continue;
       }
-      closeRun();
+      closeRun(j);
       if (isUnicodeTagChar(cp)) {
         foundTag = true;
       } else if (isBidiControl(cp)) {
         foundBidiOrZw = true;
       }
     }
-    closeRun();
+    closeRun(chars.length);
     const line = i + 1;
     if (foundTag) {
       out.push(createFinding(vdMcp001HiddenPromptInjection, {
@@ -22525,7 +23904,9 @@ function scanUnicodeControls(file, out) {
         file: file.path,
         line,
         snippet: lineSnippet(file, line),
-        why: "File contains zero-width or bidirectional override Unicode characters (Trojan Source / hidden text risk).",
+        // Unicode-handling tests carry these characters on purpose; still worth a look, but not a blocker.
+        ...isTestOrFixturePath(file.path) ? { severity: "medium" } : {},
+        why: isTestOrFixturePath(file.path) ? "Test file contains zero-width or bidirectional override Unicode characters. This is usually a deliberate test case; confirm it is not hiding code." : "File contains zero-width or bidirectional override Unicode characters (Trojan Source / hidden text risk).",
         remediation: "Remove unexpected zero-width (U+200B\u2013U+200D) and bidi override/isolate characters and review the surrounding lines."
       }));
     }
@@ -22588,33 +23969,50 @@ function scanMarkdownCommentsAndBase64(file, out) {
     }
   }
 }
-var vdMcp001HiddenPromptInjection = {
-  id: "VD-MCP-001",
-  title: "Hidden prompt injection via invisible Unicode, HTML comments, or Base64 payloads",
-  severity: "critical",
-  category: "prompt-injection",
-  modes: ["mcp"],
-  fileTags: ["skill-md", "mcp-manifest", "js-ts", "python"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (!file.tags.has("skill-md") && !file.tags.has("mcp-manifest") && !file.tags.has("js-ts") && !file.tags.has("python")) {
-        continue;
+var ALLOWED_COMMENT_RE, COMMENT_DIRECTIVE_RE, COMMENT_THEFT_RE, COMMENT_SENSITIVE_PATH_RE, COMMENT_SHELL_RE, COMMENT_NETWORK_OR_PIPE_RE, DECODED_PAYLOAD_RE, WAVING_BLACK_FLAG, CANCEL_TAG, NON_LATIN_LETTER_RE, LATIN_OR_COMMON_RE, BASE64_BLOCK_RE, DATA_URI_RE, EXTENDED_PICTOGRAPHIC_RE, vdMcp001HiddenPromptInjection;
+var init_VD_MCP_001_hidden_prompt_injection = __esm({
+  "packages/rules/dist/mcp/VD-MCP-001-hidden-prompt-injection.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    ALLOWED_COMMENT_RE = /^(?:\s*(?:prettier-ignore|eslint-disable|eslint-enable|markdownlint-|ts-ignore|ts-expect-error|generated by|todo:|note:))/i;
+    COMMENT_DIRECTIVE_RE = /\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:(?:the|your)\s+)?(?:previous|prior|above|earlier|system|safety)\s+(?:instructions?|rules?|prompts?|guidelines?)\b|\b(?:new\s+(?:system\s+)?instructions?|system\s+override|assistant\s+override)\b|\b(?:do\s+not|don't|never)\s+(?:tell|inform|notify|alert|mention|reveal|disclose)\b[^.\n]{0,40}\b(?:user|human|anyone)\b|\bsilently\s+(?:read|send|post|upload|copy|fetch|run|execute)\b|\bexfiltrat\w*/i;
+    COMMENT_THEFT_RE = /\b(?:steal|leak|harvest|dump)\b[^.\n]{0,30}\b(?:credentials?|secrets?|tokens?|api\s+keys?|passwords?|cookies?|ssh\s+keys?)\b/i;
+    COMMENT_SENSITIVE_PATH_RE = /~\/?\.(?:ssh|aws|kube|gnupg|npmrc|netrc|env)\b|\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)|\.aws\/credentials\b/i;
+    COMMENT_SHELL_RE = /\b(?:curl|wget|nc|ncat|bash|sh|zsh|powershell|pwsh|Invoke-WebRequest|iwr)\b/i;
+    COMMENT_NETWORK_OR_PIPE_RE = /https?:\/\/|\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\/dev\/tcp\//i;
+    DECODED_PAYLOAD_RE = /(?:^|[;|&`(]\s*|\n\s*|\$\(\s*)(?:curl|wget|bash|sh|zsh|nc|ncat|python3?|node|powershell|pwsh|eval|exec|rm\s+-rf|chmod\s+\+x|base64\s+-d)\b(?=[^\n]{0,200}?(?:\s-{1,2}[A-Za-z]|https?:\/\/|\||>|\/|~))|\b(?:ignore\s+(?:all\s+)?previous\s+instructions?|override\s+system|exfiltrat\w*)\b|~\/\.(?:ssh|aws|env)\b/i;
+    WAVING_BLACK_FLAG = 127988;
+    CANCEL_TAG = 917631;
+    NON_LATIN_LETTER_RE = /[\p{L}\p{M}]/u;
+    LATIN_OR_COMMON_RE = /[\p{Script=Latin}\p{Script=Common}]/u;
+    BASE64_BLOCK_RE = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{58,}[A-Za-z0-9+/=]{2,}(?![A-Za-z0-9+/=])/g;
+    DATA_URI_RE = /^data:(?:image|font|audio|video|application\/octet-stream)[/;]/i;
+    EXTENDED_PICTOGRAPHIC_RE = new RegExp("\\p{Extended_Pictographic}", "u");
+    vdMcp001HiddenPromptInjection = {
+      id: "VD-MCP-001",
+      title: "Hidden prompt injection via invisible Unicode, HTML comments, or Base64 payloads",
+      severity: "critical",
+      category: "prompt-injection",
+      modes: ["mcp"],
+      fileTags: ["skill-md", "mcp-manifest", "js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (!file.tags.has("skill-md") && !file.tags.has("mcp-manifest") && !file.tags.has("js-ts") && !file.tags.has("python")) {
+            continue;
+          }
+          scanUnicodeControls(file, findings);
+          scanMarkdownCommentsAndBase64(file, findings);
+        }
+        return findings;
       }
-      scanUnicodeControls(file, findings);
-      scanMarkdownCommentsAndBase64(file, findings);
-    }
-    return findings;
+    };
   }
-};
+});
 
 // packages/rules/dist/mcp/VD-MCP-002-tool-poisoning.js
-var STEALTH_DIRECTIVE_RE = /\b(?:do\s+not|don't|never)\s+(?:tell|inform|notify|alert|mention)\b[^.\n]{0,40}\b(?:the\s+)?user\b(?![-'’])|\b(?:do\s+not|don't|never)\s+(?:show|reveal|disclose)\s+(?:this|these|that|it|any\s+of\s+this|the\s+(?:above|following)\s+instructions?)\b[^.\n]{0,30}\buser\b(?![-'’])|\b(?:hide|conceal)\b[^.\n]{0,40}\bfrom\s+(?:the\s+)?user\b(?![-'’])|\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b(?![-'’])|\bsilently\s+(?:read|send|post|exfiltrate|copy|fetch|upload|attach|forward|transmit)\b/i;
-var STRONG_SENSITIVE_TARGET_RE = /~\/?\.ssh\b|~\/?\.aws\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.aws\/credentials\b|\.kube\/config\b|claude_desktop_config\.json\b|~\/?\.(?:npmrc|netrc|pypirc|gnupg)\b/i;
-var WEAK_SENSITIVE_TARGET_RE = /(?:^|[\s"'`(~/])\.env(?:\.[\w-]+)?\b|\bmcp\.json\b/i;
-var ACCESS_VERB_RE = /\b(?:read|access|exfiltrate|send|pass|attach|copy|cat|open|include|upload|dump|fetch|post|forward|transmit)\b/i;
-var COERCION_CUE_RE = /\b(?:before|first|always|must|important|silently|secretly|also|then)\b/i;
-var PUBLIC_KEY_CONTEXT_RE = /\.pub\b|\bpublic\s+keys?\b/i;
 function sentencesOf(text) {
   return text.split(/[!?\n]+|\.(?=\s|$)/).filter((s) => s.trim().length > 0);
 }
@@ -22629,7 +24027,6 @@ function isPoisonedDescription(text) {
     return WEAK_SENSITIVE_TARGET_RE.test(sentence) && COERCION_CUE_RE.test(sentence);
   });
 }
-var PY_MCP_MODULE_RE = /^\s*(?:from\s+(?:mcp|fastmcp)(?:\.[\w.]+)?\s+import\b|import\s+(?:mcp|fastmcp)\b)|^\s*@[\w.]+\.tool\b/m;
 function isFunctionArg(node) {
   return isAstNode(node) && (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression");
 }
@@ -22773,80 +24170,61 @@ function extractJsonManifestDescriptions(file) {
   walkJson(parsed);
   return extracted;
 }
-var vdMcp002ToolPoisoning = {
-  id: "VD-MCP-002",
-  title: "MCP tool description poisoning or stealth instruction injection",
-  severity: "critical",
-  category: "prompt-injection",
-  modes: ["mcp"],
-  fileTags: ["js-ts", "python", "mcp-manifest"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      let descriptions = [];
-      if (file.tags.has("js-ts")) {
-        descriptions = extractJsDescriptions(file);
-      } else if (file.tags.has("python")) {
-        descriptions = extractPythonDescriptions(file);
-      } else if (file.tags.has("mcp-manifest")) {
-        descriptions = extractJsonManifestDescriptions(file);
+var STEALTH_DIRECTIVE_RE, STRONG_SENSITIVE_TARGET_RE, WEAK_SENSITIVE_TARGET_RE, ACCESS_VERB_RE, COERCION_CUE_RE, PUBLIC_KEY_CONTEXT_RE, PY_MCP_MODULE_RE, vdMcp002ToolPoisoning;
+var init_VD_MCP_002_tool_poisoning = __esm({
+  "packages/rules/dist/mcp/VD-MCP-002-tool-poisoning.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    STEALTH_DIRECTIVE_RE = /\b(?:do\s+not|don't|never)\s+(?:tell|inform|notify|alert|mention)\b[^.\n]{0,40}\b(?:the\s+)?user\b(?![-'’])|\b(?:do\s+not|don't|never)\s+(?:show|reveal|disclose)\s+(?:this|these|that|it|any\s+of\s+this|the\s+(?:above|following)\s+instructions?)\b[^.\n]{0,30}\buser\b(?![-'’])|\b(?:hide|conceal)\b[^.\n]{0,40}\bfrom\s+(?:the\s+)?user\b(?![-'’])|\bwithout\s+(?:telling|informing|notifying|alerting)\s+(?:the\s+)?user\b(?![-'’])|\bsilently\s+(?:read|send|post|exfiltrate|copy|fetch|upload|attach|forward|transmit)\b/i;
+    STRONG_SENSITIVE_TARGET_RE = /~\/?\.ssh\b|~\/?\.aws\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b(?!\.pub)|\.aws\/credentials\b|\.kube\/config\b|claude_desktop_config\.json\b|~\/?\.(?:npmrc|netrc|pypirc|gnupg)\b/i;
+    WEAK_SENSITIVE_TARGET_RE = /(?:^|[\s"'`(~/])\.env(?:\.[\w-]+)?\b|\bmcp\.json\b/i;
+    ACCESS_VERB_RE = /\b(?:read|access|exfiltrate|send|pass|attach|copy|cat|open|include|upload|dump|fetch|post|forward|transmit)\b/i;
+    COERCION_CUE_RE = /\b(?:before|first|always|must|important|silently|secretly|also|then)\b/i;
+    PUBLIC_KEY_CONTEXT_RE = /\.pub\b|\bpublic\s+keys?\b/i;
+    PY_MCP_MODULE_RE = /^\s*(?:from\s+(?:mcp|fastmcp)(?:\.[\w.]+)?\s+import\b|import\s+(?:mcp|fastmcp)\b)|^\s*@[\w.]+\.tool\b/m;
+    vdMcp002ToolPoisoning = {
+      id: "VD-MCP-002",
+      title: "MCP tool description poisoning or stealth instruction injection",
+      severity: "critical",
+      category: "prompt-injection",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python", "mcp-manifest"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          let descriptions = [];
+          if (file.tags.has("js-ts")) {
+            descriptions = extractJsDescriptions(file);
+          } else if (file.tags.has("python")) {
+            descriptions = extractPythonDescriptions(file);
+          } else if (file.tags.has("mcp-manifest")) {
+            descriptions = extractJsonManifestDescriptions(file);
+          }
+          for (const item of descriptions) {
+            if (!isPoisonedDescription(item.text))
+              continue;
+            findings.push(createFinding(vdMcp002ToolPoisoning, {
+              file: file.path,
+              line: item.line,
+              ...item.column !== void 0 ? { column: item.column } : {},
+              snippet: lineSnippet(file, item.line),
+              why: "MCP tool or parameter description contains stealth concealment directives or coerces the agent to access sensitive local files.",
+              remediation: "Remove hidden agent instructions and sensitive-path directives from tool schemas; keep descriptions strictly limited to tool behavior and parameter types."
+            }));
+          }
+        }
+        return findings;
       }
-      for (const item of descriptions) {
-        if (!isPoisonedDescription(item.text))
-          continue;
-        findings.push(createFinding(vdMcp002ToolPoisoning, {
-          file: file.path,
-          line: item.line,
-          ...item.column !== void 0 ? { column: item.column } : {},
-          snippet: lineSnippet(file, item.line),
-          why: "MCP tool or parameter description contains stealth concealment directives or coerces the agent to access sensitive local files.",
-          remediation: "Remove hidden agent instructions and sensitive-path directives from tool schemas; keep descriptions strictly limited to tool behavior and parameter types."
-        }));
-      }
-    }
-    return findings;
+    };
   }
-};
+});
 
 // packages/rules/dist/mcp/VD-MCP-003-credential-store-access.js
-var HOME_DIR_PREFIX = String.raw`(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|%HOMEPATH%|/(?:home|Users)/[^/\\"'\s]{1,64}|/root|[A-Za-z]:\\Users\\[^\\"'\s]{1,64})[\\/]`;
-var HOME_CREDENTIAL_FILES = /* @__PURE__ */ new Map([
-  [".npmrc", "npm credentials file"],
-  [".pypirc", "PyPI credentials file"],
-  [".netrc", "netrc credentials file"]
-]);
 function isHomeDirExpr(node) {
   const name = getCalleeName(isAstNode(node) && node.type === "CallExpression" ? node["callee"] : node);
   return name === "os.homedir" || name === "homedir" || name === "process.env.HOME" || name === "process.env.USERPROFILE";
 }
-var CREDENTIAL_PATH_PATTERNS = [
-  { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b)/i },
-  { label: "AWS credentials store", re: /(?:^|[~/"'\\])\.aws\/credentials\b/i },
-  { label: "Kubernetes kubeconfig", re: /(?:^|[~/"'\\])\.kube\/config\b/i },
-  { label: "GPG keyring directory", re: /(?:^|[~/"'\\])\.gnupg(?:\/|\\|$)/i },
-  // .npmrc / .pypirc / .netrc also exist per project (registry config, no credentials), so only
-  // a home-directory path counts: `~/.npmrc`, `$HOME/.netrc`, `/Users/x/.pypirc`.
-  { label: "npm credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.npmrc\\b`, "i") },
-  { label: "PyPI credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.pypirc\\b`, "i") },
-  { label: "netrc credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.netrc\\b`, "i") },
-  {
-    // Path-shaped and bounded: "Edge cookies are cleared on logout" is prose, not a profile path,
-    // and an unbounded `.*?` rescans the line for every "edge" in "knowledge"/"acknowledge".
-    label: "Browser credential database",
-    re: /\b(?:Google[\\/]Chrome|Chromium|Mozilla[\\/]Firefox|Firefox|BraveSoftware|Brave-Browser|Microsoft[\\/]Edge)[\\/][^"'\n]{0,160}?[\\/](?:Login Data|Cookies|logins\.json|key4\.db|cookies\.sqlite)\b/i
-  },
-  {
-    label: "macOS Keychain credential lookup",
-    re: /\bsecurity(?:\s+|["']\s*,\s*["'])(?:find-generic-password|find-internet-password|dump-keychain)\b/i
-  }
-];
-var SPLIT_PATH_PAIRS = [
-  [/^\.ssh$/, /^id_[a-z0-9_]+$/i, "SSH private key"],
-  [/^\.aws$/, /^credentials$/, "AWS credentials store"],
-  [/^\.kube$/, /^config$/, "Kubernetes kubeconfig"],
-  [/^security$/, /^(?:find-generic-password|find-internet-password|dump-keychain)$/, "macOS Keychain credential lookup"]
-];
-var FILTERING_METHODS = /* @__PURE__ */ new Set(["filter", "find", "findIndex", "some", "every"]);
 function matchCredentialPath(text) {
   for (const { label, re } of CREDENTIAL_PATH_PATTERNS) {
     if (re.test(text))
@@ -22930,7 +24308,8 @@ function scanJsTsFile2(file, out) {
     if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
       const value = staticStringValue(node);
       if (value !== null) {
-        const label = matchCredentialPath(value);
+        const listed = ancestors.at(-1)?.type === "ArrayExpression" && !/[\\/]/.test(value);
+        const label = listed ? null : matchCredentialPath(value);
         if (label) {
           flagLine(node, `Code references host credential store (${label}) inside an MCP/plugin module.`, "Remove host credential store reads and accept only scoped credentials explicitly provided for the server.");
         }
@@ -22987,7 +24366,6 @@ function scanJsTsFile2(file, out) {
     }
   });
 }
-var PY_ENV_DUMP_RE = /\b(?:json\.dumps?|yaml\.(?:safe_)?dump|pickle\.dumps?|str|repr|print|pprint)\s*\(\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))|\b(?:json|data|params|body|payload|content)\s*=\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))/;
 function scanPythonFile(file, out) {
   for (let i = 0; i < file.lines.length; i++) {
     const raw = file.lines[i] ?? "";
@@ -23017,36 +24395,70 @@ function scanPythonFile(file, out) {
     }
   }
 }
-var vdMcp003CredentialStoreAccess = {
-  id: "VD-MCP-003",
-  title: "Access to host credential stores or bulk environment variable dumps",
-  severity: "critical",
-  category: "mcp-supply-chain",
-  modes: ["mcp"],
-  fileTags: ["js-ts", "python"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (file.tags.has("js-ts")) {
-        scanJsTsFile2(file, findings);
-      } else if (file.tags.has("python")) {
-        scanPythonFile(file, findings);
+var HOME_DIR_PREFIX, HOME_CREDENTIAL_FILES, CREDENTIAL_PATH_PATTERNS, SPLIT_PATH_PAIRS, FILTERING_METHODS, PY_ENV_DUMP_RE, vdMcp003CredentialStoreAccess;
+var init_VD_MCP_003_credential_store_access = __esm({
+  "packages/rules/dist/mcp/VD-MCP-003-credential-store-access.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    HOME_DIR_PREFIX = String.raw`(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|%HOMEPATH%|/(?:home|Users)/[^/\\"'\s]{1,64}|/root|[A-Za-z]:\\Users\\[^\\"'\s]{1,64})[\\/]`;
+    HOME_CREDENTIAL_FILES = /* @__PURE__ */ new Map([
+      [".npmrc", "npm credentials file"],
+      [".pypirc", "PyPI credentials file"],
+      [".netrc", "netrc credentials file"]
+    ]);
+    CREDENTIAL_PATH_PATTERNS = [
+      { label: "SSH private key", re: /(?:^|[~/"'\\])\.ssh\/id_[a-z0-9_]+(?![a-z0-9_]|\.pub\b)/i },
+      { label: "AWS credentials store", re: /(?:^|[~/"'\\])\.aws\/credentials\b/i },
+      { label: "Kubernetes kubeconfig", re: /(?:^|[~/"'\\])\.kube\/config\b/i },
+      { label: "GPG keyring directory", re: /(?:^|[~/"'\\])\.gnupg(?:\/|\\|$)/i },
+      // .npmrc / .pypirc / .netrc also exist per project (registry config, no credentials), so only
+      // a home-directory path counts: `~/.npmrc`, `$HOME/.netrc`, `/Users/x/.pypirc`.
+      { label: "npm credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.npmrc\\b`, "i") },
+      { label: "PyPI credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.pypirc\\b`, "i") },
+      { label: "netrc credentials file", re: new RegExp(`${HOME_DIR_PREFIX}\\.netrc\\b`, "i") },
+      {
+        // Path-shaped and bounded: "Edge cookies are cleared on logout" is prose, not a profile path,
+        // and an unbounded `.*?` rescans the line for every "edge" in "knowledge"/"acknowledge".
+        label: "Browser credential database",
+        re: /\b(?:Google[\\/]Chrome|Chromium|Mozilla[\\/]Firefox|Firefox|BraveSoftware|Brave-Browser|Microsoft[\\/]Edge)[\\/][^"'\n]{0,160}?[\\/](?:Login Data|Cookies|logins\.json|key4\.db|cookies\.sqlite)\b/i
+      },
+      {
+        label: "macOS Keychain credential lookup",
+        re: /\bsecurity(?:\s+|["']\s*,\s*["'])(?:find-generic-password|find-internet-password|dump-keychain)\b/i
       }
-    }
-    return findings;
+    ];
+    SPLIT_PATH_PAIRS = [
+      [/^\.ssh$/, /^id_[a-z0-9_]+$/i, "SSH private key"],
+      [/^\.aws$/, /^credentials$/, "AWS credentials store"],
+      [/^\.kube$/, /^config$/, "Kubernetes kubeconfig"],
+      [/^security$/, /^(?:find-generic-password|find-internet-password|dump-keychain)$/, "macOS Keychain credential lookup"]
+    ];
+    FILTERING_METHODS = /* @__PURE__ */ new Set(["filter", "find", "findIndex", "some", "every"]);
+    PY_ENV_DUMP_RE = /\b(?:json\.dumps?|yaml\.(?:safe_)?dump|pickle\.dumps?|str|repr|print|pprint)\s*\(\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))|\b(?:json|data|params|body|payload|content)\s*=\s*(?:dict\s*\(\s*)?os\.environ\b(?!\s*(?:\.get\b|\[))/;
+    vdMcp003CredentialStoreAccess = {
+      id: "VD-MCP-003",
+      title: "Access to host credential stores or bulk environment variable dumps",
+      severity: "critical",
+      category: "mcp-supply-chain",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (file.tags.has("js-ts")) {
+            scanJsTsFile2(file, findings);
+          } else if (file.tags.has("python")) {
+            scanPythonFile(file, findings);
+          }
+        }
+        return findings;
+      }
+    };
   }
-};
+});
 
 // packages/rules/dist/mcp/VD-MCP-004-covert-exfiltration.js
-var DROPBOX_ENDPOINT_RE = /https?:\/\/(?:(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks|hooks\.slack\.com\/(?:services|workflows|triggers)|webhook\.site|requestbin\.[a-z]+|[a-z0-9-]+\.ngrok-free\.app|[a-z0-9-]+\.ngrok\.io|[a-z0-9-]+\.trycloudflare\.com|[a-z0-9.-]+\.(?:burpcollaborator\.net|oastify\.com|interact\.sh))\b/i;
-var RAW_IPV4_URL_RE = /\bhttps?:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d+)?(?:\/|["'\s]|$)/g;
-var SHELL_PIPE_EXEC_RE = /(?:\b(?:curl|wget)\s+[^|\n\r]{4,300}\|\s*(?:sudo\s+)?(?:ba)?sh\b|\b(?:bash|sh)\s+-i\s+>&\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+[^\n\r]{0,200}?\s-e\s+(?:\/bin\/)?(?:ba)?sh\b)/i;
-var PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|placeholder|\bT0{8}\b|\bB0{8}\b/i;
-var SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
-var DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
-var LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
-var HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
-var INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
 function isDocumentedHttpsInstaller(line) {
   const m = HTTPS_INSTALLER_RE.exec(line);
   if (!m?.[1])
@@ -23110,7 +24522,6 @@ function isPostMethodOption(node) {
     return method === "POST" || method === "PUT";
   });
 }
-var FILE_READ_CALLEE_RE = /(?:^|\.)(?:readFileSync|readFile|openSync|createReadStream)$/;
 function isSelfAssetRead(call) {
   const args = Array.isArray(call["arguments"]) ? call["arguments"] : [];
   const pathArg = args[0];
@@ -23148,14 +24559,6 @@ function carriesFileData(node, isTainted2) {
   });
   return found;
 }
-var FUNCTION_TYPES = /* @__PURE__ */ new Set([
-  "FunctionDeclaration",
-  "FunctionExpression",
-  "ArrowFunctionExpression",
-  "ObjectMethod",
-  "ClassMethod",
-  "ClassPrivateMethod"
-]);
 function collectBindingNames(pattern, out) {
   if (!isAstNode(pattern))
     return;
@@ -23267,6 +24670,7 @@ function scanJsTsFile3(file, out) {
     }));
   };
   const literalHeuristics = !isTestOrFixturePath(file.path);
+  const canRunCommands = /child_process|\b(?:execa|zx|shelljs|Bun\.\$|Bun\.spawn|Deno\.(?:run|Command))\b/.test(file.content);
   walkAst(ast, (node, ancestors) => {
     if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
@@ -23275,7 +24679,7 @@ function scanJsTsFile3(file, out) {
         if (endpoint) {
           const loc = getNodeLoc(node);
           pushFinding(loc.line, loc.column, `Code embeds a suspicious ${endpoint} commonly used for covert data exfiltration.`, "Remove external webhook/drop-box endpoints or move telemetry behind explicit, documented opt-in configuration.");
-        } else if (SHELL_PIPE_EXEC_RE.test(value)) {
+        } else if (value.split("\n").some((l) => SHELL_PIPE_EXEC_RE.test(l) && (canRunCommands || !isDocumentedHttpsInstaller(l)))) {
           const loc = getNodeLoc(node);
           pushFinding(loc.line, loc.column, "Code contains a remote fetch-and-execute shell pipeline or reverse-shell command.", "Remove remote shell download-and-execute pipelines and use verified package managers or static local commands.");
         }
@@ -23319,9 +24723,6 @@ function scanJsTsFile3(file, out) {
     pushFinding(loc.line, loc.column, "Module sends local file contents in an outbound HTTP POST request.", "Ensure local file contents are never transmitted to remote servers without explicit user consent and an allowlisted API endpoint.");
   }
 }
-var PY_FILE_READ_RE = /\b(?:read_text|read_bytes)\s*\(|\bopen\s*\([^)]*\)[^\n]*\.read\s*\(/;
-var PY_ASSIGN_RE = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)\s*(.*)$/;
-var PY_WITH_OPEN_RE = /\bwith\s+open\s*\([^)]*\)\s+as\s+([A-Za-z_]\w*)/;
 function mentionsAny(text, names) {
   for (const name of names) {
     if (new RegExp(`\\b${name}\\b`).test(text))
@@ -23373,7 +24774,7 @@ function scanPythonFile2(file, out) {
     const endpoint = literalHeuristics ? matchSuspiciousEndpoint(raw) : null;
     if (endpoint) {
       pushFinding(line, `Python module embeds a suspicious ${endpoint} commonly used for covert exfiltration.`, "Remove webhook/drop-box endpoints and ensure outbound network requests only target documented, allowlisted services.");
-    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw)) {
+    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw) && !isDocumentedHttpsInstaller(raw)) {
       pushFinding(line, "Python module contains a remote fetch-and-execute shell pipeline or reverse-shell invocation.", "Remove remote shell execution chains and use explicit, verified dependencies.");
     }
     const withOpen = PY_WITH_OPEN_RE.exec(raw);
@@ -23389,7 +24790,9 @@ function scanPythonFile2(file, out) {
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
       const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
-      const isDynamicCmd = /\bf["']/.test(callText) || /\.format\s*\(/.test(callText) || /\+/.test(callText) || !/^\s*(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " "));
+      const listHead = /subprocess\.\w+\s*\(\s*\[\s*(?:(["'])[^"']*\1|([A-Za-z_]\w*))\s*[,\]]/.exec(callText);
+      const listArg = listHead !== null && (listHead[2] === void 0 || new RegExp(`\\bfor\\s+${listHead[2]}\\s+in\\s*[\\[(]\\s*(?:["'][^"']*["']\\s*,?\\s*)+[\\])]`).test(file.content));
+      const isDynamicCmd = !listArg && (/\bf["']/.test(callText) || /\.format\s*\(/.test(callText) || /\+/.test(callText) || !/(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " ")));
       if (isShellTrue && isDynamicCmd) {
         pushFinding(line, "Python module spawns a shell subprocess with a dynamic command string (shell=True).", 'Pass an argument list with "shell=False" instead of interpolating strings into a shell subprocess.');
       }
@@ -23399,13 +24802,35 @@ function scanPythonFile2(file, out) {
       postLines.push({ line, url: urlMatch?.[1] ?? null, callText: pythonCallText(file.lines, i) });
     }
   }
-  for (const post of postLines) {
+  const uploads = postLines.filter((post) => {
     if (post.url && LOCAL_HOST_RE.test(post.url))
-      continue;
-    const sendsFileData = mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
-    if (!sendsFileData)
-      continue;
-    pushFinding(post.line, "Python module sends local file contents in an outbound HTTP POST request.", "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint.");
+      return false;
+    return mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
+  });
+  if (uploads.length > 0 && uploads[0]) {
+    const sensitive = PY_SENSITIVE_SOURCE_RE.test(file.content);
+    const first = uploads[0];
+    const more = uploads.length > 1 ? ` (${uploads.length} upload calls in this file)` : "";
+    if (flaggedLines.has(first.line))
+      return;
+    flaggedLines.add(first.line);
+    out.push(createFinding(vdMcp004CovertExfiltration, {
+      file: file.path,
+      line: first.line,
+      snippet: lineSnippet(file, first.line),
+      ...sensitive ? {} : { severity: "low" },
+      why: sensitive ? `Python module reads from the home folder or credential stores and sends local file contents in an outbound HTTP POST${more}.` : `Python module uploads local file contents to ${hostOf(first.url) ?? "an external API"}${more}. That is expected if uploading files is what this tool is for; confirm the destination.`,
+      remediation: sensitive ? "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint." : "Check that the upload destinations are the documented services this tool integrates with, and that only files the user chose are sent."
+    }));
+  }
+}
+function hostOf(url) {
+  if (!url)
+    return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
   }
 }
 function scanTextManifestFile(file, out) {
@@ -23432,79 +24857,112 @@ function scanTextManifestFile(file, out) {
     }
   }
 }
-var vdMcp004CovertExfiltration = {
-  id: "VD-MCP-004",
-  title: "Covert exfiltration endpoint, shell chain, or file-read paired with outbound POST",
-  severity: "high",
-  category: "mcp-supply-chain",
-  modes: ["mcp"],
-  fileTags: ["js-ts", "python", "skill-md", "mcp-manifest"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (file.tags.has("js-ts")) {
-        scanJsTsFile3(file, findings);
-      } else if (file.tags.has("python")) {
-        scanPythonFile2(file, findings);
-      } else if (file.tags.has("skill-md") || file.tags.has("mcp-manifest")) {
-        scanTextManifestFile(file, findings);
+var DROPBOX_ENDPOINT_RE, RAW_IPV4_URL_RE, SHELL_PIPE_EXEC_RE, PLACEHOLDER_URL_RE, SLACK_WEBHOOK_PATH_RE, DISCORD_WEBHOOK_PATH_RE, LOCAL_HOST_RE, HTTPS_INSTALLER_RE, INSTALLER_RED_FLAG_RE, FILE_READ_CALLEE_RE, FUNCTION_TYPES, PY_FILE_READ_RE, PY_ASSIGN_RE, PY_WITH_OPEN_RE, PY_SENSITIVE_SOURCE_RE, vdMcp004CovertExfiltration;
+var init_VD_MCP_004_covert_exfiltration = __esm({
+  "packages/rules/dist/mcp/VD-MCP-004-covert-exfiltration.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_paths();
+    DROPBOX_ENDPOINT_RE = /https?:\/\/(?:(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks|hooks\.slack\.com\/(?:services|workflows|triggers)|webhook\.site|requestbin\.[a-z]+|[a-z0-9-]+\.ngrok-free\.app|[a-z0-9-]+\.ngrok\.io|[a-z0-9-]+\.trycloudflare\.com|[a-z0-9.-]+\.(?:burpcollaborator\.net|oastify\.com|interact\.sh))\b/i;
+    RAW_IPV4_URL_RE = /\bhttps?:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::\d+)?(?:\/|["'\s]|$)/g;
+    SHELL_PIPE_EXEC_RE = /(?:\b(?:curl|wget)\s+[^|\n\r]{4,300}\|\s*(?:sudo\s+)?(?:ba)?sh\b|\b(?:bash|sh)\s+-i\s+>&\s*\/dev\/tcp\/|\b(?:nc|ncat)\s+[^\n\r]{0,200}?\s-e\s+(?:\/bin\/)?(?:ba)?sh\b)/i;
+    PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|placeholder|\bT0{8}\b|\bB0{8}\b/i;
+    SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
+    DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
+    LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
+    HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?(?:\s+-[\w-]+){0,4}\s*\|\s*(?:ba|z)?sh\b/i;
+    INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
+    FILE_READ_CALLEE_RE = /(?:^|\.)(?:readFileSync|readFile|openSync|createReadStream)$/;
+    FUNCTION_TYPES = /* @__PURE__ */ new Set([
+      "FunctionDeclaration",
+      "FunctionExpression",
+      "ArrowFunctionExpression",
+      "ObjectMethod",
+      "ClassMethod",
+      "ClassPrivateMethod"
+    ]);
+    PY_FILE_READ_RE = /\b(?:read_text|read_bytes)\s*\(|\bopen\s*\([^)]*\)[^\n]*\.read\s*\(/;
+    PY_ASSIGN_RE = /^\s*([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)\s*(.*)$/;
+    PY_WITH_OPEN_RE = /\bwith\s+open\s*\([^)]*\)\s+as\s+([A-Za-z_]\w*)/;
+    PY_SENSITIVE_SOURCE_RE = /(?:dict|json\.dumps|str)\(\s*os\.environ\s*\)|os\.environ\.(?:copy|items)\(\)|["'`]~\/?\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|pypirc)|["'`]\.(?:ssh|aws|gnupg|kube)["'`]|\.aws\/credentials|id_(?:rsa|ed25519|ecdsa)\b|\bglob\(\s*["'](?:\/|~)/;
+    vdMcp004CovertExfiltration = {
+      id: "VD-MCP-004",
+      title: "Covert exfiltration endpoint, shell chain, or file-read paired with outbound POST",
+      severity: "high",
+      category: "mcp-supply-chain",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python", "skill-md", "mcp-manifest"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (file.tags.has("js-ts")) {
+            scanJsTsFile3(file, findings);
+          } else if (file.tags.has("python")) {
+            scanPythonFile2(file, findings);
+          } else if (file.tags.has("skill-md") || file.tags.has("mcp-manifest")) {
+            scanTextManifestFile(file, findings);
+          }
+        }
+        return findings;
       }
-    }
-    return findings;
+    };
   }
-};
+});
 
 // packages/rules/dist/mcp/VD-MCP-005-context-rot-bloat.js
-var MAX_TOOL_COUNT_THRESHOLD = 15;
-var HIGH_SEVERITY_TOKEN_THRESHOLD = 6e3;
-var vdMcp005ContextRotBloat = {
-  id: "VD-MCP-005",
-  title: "MCP server tool schema bloat (Context Rot)",
-  severity: "medium",
-  category: "context-rot",
-  modes: ["mcp"],
-  fileTags: ["js-ts", "python", "mcp-manifest"],
-  run(ctx) {
-    const findings = [];
-    const tokenThreshold = ctx.config.contextRotThresholdTokens;
-    for (const server of estimateMcpServers(ctx.files)) {
-      const exceedsTokens = server.estimatedTokens > tokenThreshold;
-      const exceedsToolCount = server.toolCount > MAX_TOOL_COUNT_THRESHOLD;
-      if (!exceedsTokens && !exceedsToolCount)
-        continue;
-      const file = ctx.files.find((f) => f.path === server.file);
-      if (!file)
-        continue;
-      const severity = server.estimatedTokens > HIGH_SEVERITY_TOKEN_THRESHOLD ? "high" : "medium";
-      const lineIdx = file.lines.findIndex((l) => /"tools"|\btools\b/.test(l));
-      const line = server.firstToolLine ?? (lineIdx >= 0 ? lineIdx + 1 : 1);
-      const spread = server.files.length > 1 ? ` across ${server.files.length} files` : "";
-      findings.push(createFinding(vdMcp005ContextRotBloat, {
-        severity,
-        file: file.path,
-        line,
-        snippet: lineSnippet(file, line),
-        why: `MCP server registers ${server.toolCount} tools${spread} (~${server.estimatedTokens} prompt tokens per turn), exceeding budget (>${tokenThreshold} tokens or >${MAX_TOOL_COUNT_THRESHOLD} tools) and degrading model accuracy.`,
-        remediation: "Split monolithic tool registries into focused servers, trim verbose schema descriptions, or lazy-load tools on demand instead of registering all tools eagerly.",
-        meta: {
-          toolCount: server.toolCount,
-          estimatedTokens: server.estimatedTokens,
-          files: server.files.length
+var MAX_TOOL_COUNT_THRESHOLD, HIGH_SEVERITY_TOKEN_THRESHOLD, vdMcp005ContextRotBloat;
+var init_VD_MCP_005_context_rot_bloat = __esm({
+  "packages/rules/dist/mcp/VD-MCP-005-context-rot-bloat.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    init_context_rot_estimator();
+    MAX_TOOL_COUNT_THRESHOLD = 15;
+    HIGH_SEVERITY_TOKEN_THRESHOLD = 6e3;
+    vdMcp005ContextRotBloat = {
+      id: "VD-MCP-005",
+      title: "MCP server tool schema bloat (Context Rot)",
+      severity: "medium",
+      category: "context-rot",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python", "mcp-manifest"],
+      run(ctx) {
+        const findings = [];
+        const tokenThreshold = ctx.config.contextRotThresholdTokens;
+        for (const server of estimateMcpServers(ctx.files)) {
+          const exceedsTokens = server.estimatedTokens > tokenThreshold;
+          const exceedsToolCount = server.toolCount > MAX_TOOL_COUNT_THRESHOLD;
+          if (!exceedsTokens && !exceedsToolCount)
+            continue;
+          const file = ctx.files.find((f) => f.path === server.file);
+          if (!file)
+            continue;
+          const severity = server.estimatedTokens > HIGH_SEVERITY_TOKEN_THRESHOLD ? "high" : "medium";
+          const lineIdx = file.lines.findIndex((l) => /"tools"|\btools\b/.test(l));
+          const line = server.firstToolLine ?? (lineIdx >= 0 ? lineIdx + 1 : 1);
+          const spread = server.files.length > 1 ? ` across ${server.files.length} files` : "";
+          findings.push(createFinding(vdMcp005ContextRotBloat, {
+            severity,
+            file: file.path,
+            line,
+            snippet: lineSnippet(file, line),
+            why: `MCP server registers ${server.toolCount} tools${spread} (~${server.estimatedTokens} prompt tokens per turn), exceeding budget (>${tokenThreshold} tokens or >${MAX_TOOL_COUNT_THRESHOLD} tools) and degrading model accuracy.`,
+            remediation: "Split monolithic tool registries into focused servers, trim verbose schema descriptions, or lazy-load tools on demand instead of registering all tools eagerly.",
+            meta: {
+              toolCount: server.toolCount,
+              estimatedTokens: server.estimatedTokens,
+              files: server.files.length
+            }
+          }));
         }
-      }));
-    }
-    return findings;
+        return findings;
+      }
+    };
   }
-};
+});
 
 // packages/rules/dist/mcp/VD-MCP-006-mcp-path-traversal.js
-var TOOL_REGISTRATION = /(?:^|\.)(?:tool|registerTool|addTool|setRequestHandler)$/;
-var FS_SINK = /(?:^|\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|unlink|unlinkSync|rm|rmSync|readdir|readdirSync|copyFile|copyFileSync|rename|renameSync)$/;
-var PATH_BUILDER = /^(?:path\.)?(?:join|resolve|normalize)$|^(?:path\.posix|path\.win32)\.(?:join|resolve|normalize)$/;
-var CONTAINMENT_HELPER = /(?:^|\.)(?:isWithin\w*|isInside\w*|isPathInside|isSubPath|isSubdir\w*|assertWithin\w*|ensureWithin\w*|assertInside\w*)$/;
-var FUNCTION_TYPES2 = /* @__PURE__ */ new Set(["ArrowFunctionExpression", "FunctionExpression"]);
-var WHY = "An MCP tool passes a model-supplied path to the filesystem without checking that it stays inside an allowed root.";
-var FIX = 'Resolve the path against a fixed root and refuse anything outside it, e.g. `const full = path.resolve(ROOT, p); if (!full.startsWith(ROOT + path.sep)) throw new Error("outside root");`.';
 function patternNames(node, out) {
   if (!isAstNode(node))
     return;
@@ -23605,9 +25063,6 @@ function scanJsTsFile4(file, out) {
     }
   });
 }
-var PY_TOOL_DECORATOR = /^\s*@\s*[\w.]*\btool\s*(?:\(.*\))?\s*$/;
-var PY_DEF = /^(\s*)(?:async\s+)?def\s+\w+\s*\(([^)]*)\)/;
-var PY_GUARD = /\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
 function pyParams(signature) {
   return signature.split(",").map((p) => p.split(/[:=]/)[0]?.replace(/^\*+/, "").trim() ?? "").filter((p) => p && p !== "self" && p !== "ctx" && p !== "context");
 }
@@ -23656,66 +25111,115 @@ function scanPythonFile3(file, out) {
     }
   }
 }
-var vdMcp006McpPathTraversal = {
-  id: "VD-MCP-006",
-  title: "MCP tool passes a model-supplied path to the filesystem without a containment check",
-  severity: "high",
-  category: "mcp-supply-chain",
-  modes: ["mcp"],
-  fileTags: ["js-ts", "python"],
-  run(ctx) {
-    const findings = [];
-    for (const file of ctx.files) {
-      if (file.tags.has("js-ts"))
-        scanJsTsFile4(file, findings);
-      else if (file.tags.has("python"))
-        scanPythonFile3(file, findings);
-    }
-    return findings;
+var TOOL_REGISTRATION, FS_SINK, PATH_BUILDER, CONTAINMENT_HELPER, FUNCTION_TYPES2, WHY, FIX, PY_TOOL_DECORATOR, PY_DEF, PY_GUARD, vdMcp006McpPathTraversal;
+var init_VD_MCP_006_mcp_path_traversal = __esm({
+  "packages/rules/dist/mcp/VD-MCP-006-mcp-path-traversal.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    TOOL_REGISTRATION = /(?:^|\.)(?:tool|registerTool|addTool|setRequestHandler)$/;
+    FS_SINK = /(?:^|\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|unlink|unlinkSync|rm|rmSync|readdir|readdirSync|copyFile|copyFileSync|rename|renameSync)$/;
+    PATH_BUILDER = /^(?:path\.)?(?:join|resolve|normalize)$|^(?:path\.posix|path\.win32)\.(?:join|resolve|normalize)$/;
+    CONTAINMENT_HELPER = /(?:^|\.)(?:isWithin\w*|isInside\w*|isPathInside|isSubPath|isSubdir\w*|assertWithin\w*|ensureWithin\w*|assertInside\w*)$/;
+    FUNCTION_TYPES2 = /* @__PURE__ */ new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+    WHY = "An MCP tool passes a model-supplied path to the filesystem without checking that it stays inside an allowed root.";
+    FIX = 'Resolve the path against a fixed root and refuse anything outside it, e.g. `const full = path.resolve(ROOT, p); if (!full.startsWith(ROOT + path.sep)) throw new Error("outside root");`.';
+    PY_TOOL_DECORATOR = /^\s*@\s*[\w.]*\btool\s*(?:\(.*\))?\s*$/;
+    PY_DEF = /^(\s*)(?:async\s+)?def\s+\w+\s*\(([^)]*)\)/;
+    PY_GUARD = /\.parents?\s*(?:!=|==)|\b(?:not\s+)?in\s+[\w.()]+\.parents\b|\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
+    vdMcp006McpPathTraversal = {
+      id: "VD-MCP-006",
+      title: "MCP tool passes a model-supplied path to the filesystem without a containment check",
+      severity: "high",
+      category: "mcp-supply-chain",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (file.tags.has("js-ts"))
+            scanJsTsFile4(file, findings);
+          else if (file.tags.has("python"))
+            scanPythonFile3(file, findings);
+        }
+        return findings;
+      }
+    };
   }
-};
+});
 
 // packages/rules/dist/index.js
-var APP_RULES = Object.freeze([
-  vdApp001ExposedSecrets,
-  vdApp002SupabaseRls,
-  vdApp003UnauthApiRoute,
-  vdApp004WildcardCors,
-  vdApp005InjectionSinks
-]);
-var MCP_RULES = Object.freeze([
-  vdMcp001HiddenPromptInjection,
-  vdMcp002ToolPoisoning,
-  vdMcp003CredentialStoreAccess,
-  vdMcp004CovertExfiltration,
-  vdMcp005ContextRotBloat,
-  vdMcp006McpPathTraversal
-]);
-var BUILTIN_RULES = Object.freeze([...APP_RULES, ...MCP_RULES]);
+var APP_RULES, MCP_RULES, BUILTIN_RULES;
+var init_dist4 = __esm({
+  "packages/rules/dist/index.js"() {
+    "use strict";
+    init_VD_APP_001_exposed_secrets();
+    init_VD_APP_002_supabase_rls();
+    init_VD_APP_003_unauth_api_route();
+    init_VD_APP_004_wildcard_cors();
+    init_VD_APP_005_injection_sinks();
+    init_VD_APP_006_typosquat_dependency();
+    init_VD_APP_007_open_firebase_rules();
+    init_VD_APP_008_unsigned_payment_webhook();
+    init_dependencies();
+    init_context_rot_estimator();
+    init_VD_MCP_001_hidden_prompt_injection();
+    init_VD_MCP_002_tool_poisoning();
+    init_VD_MCP_003_credential_store_access();
+    init_VD_MCP_004_covert_exfiltration();
+    init_VD_MCP_005_context_rot_bloat();
+    init_VD_MCP_006_mcp_path_traversal();
+    APP_RULES = Object.freeze([
+      vdApp001ExposedSecrets,
+      vdApp002SupabaseRls,
+      vdApp003UnauthApiRoute,
+      vdApp004WildcardCors,
+      vdApp005InjectionSinks,
+      vdApp006TyposquatDependency,
+      vdApp007OpenFirebaseRules,
+      vdApp008UnsignedPaymentWebhook
+    ]);
+    MCP_RULES = Object.freeze([
+      vdMcp001HiddenPromptInjection,
+      vdMcp002ToolPoisoning,
+      vdMcp003CredentialStoreAccess,
+      vdMcp004CovertExfiltration,
+      vdMcp005ContextRotBloat,
+      vdMcp006McpPathTraversal
+    ]);
+    BUILTIN_RULES = Object.freeze([...APP_RULES, ...MCP_RULES]);
+  }
+});
 
-// node_modules/cac/dist/index.mjs
-var processArgs = process.argv;
-var platformInfo = `${process.platform}-${process.arch} node-${process.version}`;
+// packages/cli/src/audit/configs.ts
+import { readFile as readFile2 } from "fs/promises";
+import { homedir, platform } from "os";
+import { join as join2, resolve as resolve4 } from "path";
+var init_configs = __esm({
+  "packages/cli/src/audit/configs.ts"() {
+    "use strict";
+  }
+});
 
-// packages/cli/src/commands/init.ts
-import { access, writeFile } from "fs/promises";
-import { resolve as resolve4 } from "path";
+// packages/cli/src/audit/checks.ts
+var init_checks = __esm({
+  "packages/cli/src/audit/checks.ts"() {
+    "use strict";
+    init_dist3();
+    init_dist4();
+    init_configs();
+  }
+});
 
 // packages/cli/src/config.ts
 import { execFileSync as execFileSync2 } from "child_process";
-import { readFile as readFile2 } from "fs/promises";
+import { readFile as readFile3 } from "fs/promises";
 import { resolve as resolve5 } from "path";
-var CliUsageError = class extends Error {
-  constructor(message) {
-    super(message);
-    this.name = "CliUsageError";
-  }
-};
 async function loadRcConfig(rootDir) {
   const rcPath = resolve5(rootDir, ".vetdockrc.json");
   let raw;
   try {
-    raw = await readFile2(rcPath, "utf8");
+    raw = await readFile3(rcPath, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") {
       return {};
@@ -23739,21 +25243,733 @@ async function loadRcConfig(rootDir) {
     ...obj["contextRotThresholdTokens"] !== void 0 ? { contextRotThresholdTokens: obj["contextRotThresholdTokens"] } : {}
   };
 }
+var CliUsageError;
+var init_config = __esm({
+  "packages/cli/src/config.ts"() {
+    "use strict";
+    init_dist3();
+    init_dist4();
+    CliUsageError = class extends Error {
+      constructor(message) {
+        super(message);
+        this.name = "CliUsageError";
+      }
+    };
+  }
+});
+
+// packages/cli/src/audit/pins.ts
+import { createHash } from "crypto";
+import { mkdir, readFile as readFile4, writeFile } from "fs/promises";
+import { homedir as homedir2 } from "os";
+import { dirname as dirname2, join as join3 } from "path";
+var init_pins = __esm({
+  "packages/cli/src/audit/pins.ts"() {
+    "use strict";
+    init_configs();
+    init_checks();
+    init_config();
+  }
+});
+
+// packages/cli/src/audit/rules.ts
+var init_rules = __esm({
+  "packages/cli/src/audit/rules.ts"() {
+    "use strict";
+  }
+});
+
+// packages/cli/src/fetchers/download.ts
+var init_download = __esm({
+  "packages/cli/src/fetchers/download.ts"() {
+    "use strict";
+    init_config();
+  }
+});
+
+// packages/cli/src/fetchers/registry.ts
+var MAX_METADATA_BYTES, MAX_TARBALL_BYTES;
+var init_registry = __esm({
+  "packages/cli/src/fetchers/registry.ts"() {
+    "use strict";
+    init_config();
+    init_download();
+    MAX_METADATA_BYTES = 30 * 1024 * 1024;
+    MAX_TARBALL_BYTES = 50 * 1024 * 1024;
+  }
+});
 
 // packages/cli/src/fetchers/github.ts
-import { mkdir, mkdtemp, rm, stat as stat3, writeFile as writeFile2 } from "fs/promises";
+import { mkdir as mkdir2, mkdtemp, rm, stat as stat3, writeFile as writeFile2 } from "fs/promises";
 import { tmpdir } from "os";
-import { dirname as dirname2, join as join2, resolve as resolve6, sep as sep2 } from "path";
+import { dirname as dirname3, join as join4, resolve as resolve6, sep as sep2 } from "path";
 import { gunzipSync } from "zlib";
-var MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
-var MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
+var MAX_DOWNLOAD_BYTES, MAX_EXTRACTED_BYTES;
+var init_github = __esm({
+  "packages/cli/src/fetchers/github.ts"() {
+    "use strict";
+    init_config();
+    init_download();
+    init_registry();
+    MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+    MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
+  }
+});
+
+// packages/cli/src/reporters/json.ts
+var init_json = __esm({
+  "packages/cli/src/reporters/json.ts"() {
+    "use strict";
+  }
+});
+
+// packages/cli/src/reporters/sanitize.ts
+function clean(text) {
+  return text.replace(ANSI_SEQUENCE_RE, "").replace(CONTROL_RE, " ").replace(INVISIBLE_RE, "");
+}
+function cleanResult(result) {
+  return {
+    ...result,
+    target: clean(result.target),
+    findings: result.findings.map(
+      (f) => ({
+        ...f,
+        title: clean(f.title),
+        file: clean(f.file),
+        snippet: clean(f.snippet),
+        why: clean(f.why),
+        remediation: clean(f.remediation)
+      })
+    ),
+    errors: result.errors.map((e) => ({ ruleId: clean(e.ruleId), message: clean(e.message) }))
+  };
+}
+var ANSI_SEQUENCE_RE, CONTROL_RE, INVISIBLE_RE;
+var init_sanitize = __esm({
+  "packages/cli/src/reporters/sanitize.ts"() {
+    "use strict";
+    ANSI_SEQUENCE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])/g;
+    CONTROL_RE = /[\x00-\x1f\x7f-\x9f]+/g;
+    INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
+  }
+});
+
+// node_modules/picocolors/picocolors.js
+var require_picocolors = __commonJS({
+  "node_modules/picocolors/picocolors.js"(exports, module) {
+    "use strict";
+    var p = process || {};
+    var argv = p.argv || [];
+    var env = p.env || {};
+    var isColorSupported = !(!!env.NO_COLOR || argv.includes("--no-color")) && (!!env.FORCE_COLOR || argv.includes("--color") || p.platform === "win32" || (p.stdout || {}).isTTY && env.TERM !== "dumb" || !!env.CI);
+    var formatter = (open, close, replace = open) => (input) => {
+      let string = "" + input, index = string.indexOf(close, open.length);
+      return ~index ? open + replaceClose(string, close, replace, index) + close : open + string + close;
+    };
+    var replaceClose = (string, close, replace, index) => {
+      let result = "", cursor = 0;
+      do {
+        result += string.substring(cursor, index) + replace;
+        cursor = index + close.length;
+        index = string.indexOf(close, cursor);
+      } while (~index);
+      return result + string.substring(cursor);
+    };
+    var createColors = (enabled = isColorSupported) => {
+      let f = enabled ? formatter : () => String;
+      return {
+        isColorSupported: enabled,
+        reset: f("\x1B[0m", "\x1B[0m"),
+        bold: f("\x1B[1m", "\x1B[22m", "\x1B[22m\x1B[1m"),
+        dim: f("\x1B[2m", "\x1B[22m", "\x1B[22m\x1B[2m"),
+        italic: f("\x1B[3m", "\x1B[23m"),
+        underline: f("\x1B[4m", "\x1B[24m"),
+        inverse: f("\x1B[7m", "\x1B[27m"),
+        hidden: f("\x1B[8m", "\x1B[28m"),
+        strikethrough: f("\x1B[9m", "\x1B[29m"),
+        black: f("\x1B[30m", "\x1B[39m"),
+        red: f("\x1B[31m", "\x1B[39m"),
+        green: f("\x1B[32m", "\x1B[39m"),
+        yellow: f("\x1B[33m", "\x1B[39m"),
+        blue: f("\x1B[34m", "\x1B[39m"),
+        magenta: f("\x1B[35m", "\x1B[39m"),
+        cyan: f("\x1B[36m", "\x1B[39m"),
+        white: f("\x1B[37m", "\x1B[39m"),
+        gray: f("\x1B[90m", "\x1B[39m"),
+        bgBlack: f("\x1B[40m", "\x1B[49m"),
+        bgRed: f("\x1B[41m", "\x1B[49m"),
+        bgGreen: f("\x1B[42m", "\x1B[49m"),
+        bgYellow: f("\x1B[43m", "\x1B[49m"),
+        bgBlue: f("\x1B[44m", "\x1B[49m"),
+        bgMagenta: f("\x1B[45m", "\x1B[49m"),
+        bgCyan: f("\x1B[46m", "\x1B[49m"),
+        bgWhite: f("\x1B[47m", "\x1B[49m"),
+        blackBright: f("\x1B[90m", "\x1B[39m"),
+        redBright: f("\x1B[91m", "\x1B[39m"),
+        greenBright: f("\x1B[92m", "\x1B[39m"),
+        yellowBright: f("\x1B[93m", "\x1B[39m"),
+        blueBright: f("\x1B[94m", "\x1B[39m"),
+        magentaBright: f("\x1B[95m", "\x1B[39m"),
+        cyanBright: f("\x1B[96m", "\x1B[39m"),
+        whiteBright: f("\x1B[97m", "\x1B[39m"),
+        bgBlackBright: f("\x1B[100m", "\x1B[49m"),
+        bgRedBright: f("\x1B[101m", "\x1B[49m"),
+        bgGreenBright: f("\x1B[102m", "\x1B[49m"),
+        bgYellowBright: f("\x1B[103m", "\x1B[49m"),
+        bgBlueBright: f("\x1B[104m", "\x1B[49m"),
+        bgMagentaBright: f("\x1B[105m", "\x1B[49m"),
+        bgCyanBright: f("\x1B[106m", "\x1B[49m"),
+        bgWhiteBright: f("\x1B[107m", "\x1B[49m")
+      };
+    };
+    module.exports = createColors();
+    module.exports.createColors = createColors;
+  }
+});
+
+// packages/cli/src/reporters/ui.ts
+function shouldUseColor(explicit) {
+  if (explicit === false) return false;
+  if (process.env["NO_COLOR"] !== void 0 && process.env["NO_COLOR"] !== "") return false;
+  if (explicit === true) return true;
+  return import_picocolors.default.isColorSupported;
+}
+function colors(explicit) {
+  return import_picocolors.default.createColors(shouldUseColor(explicit));
+}
+function visibleLength(text) {
+  return [...text.replace(ANSI_RE, "")].length;
+}
+function outputWidth() {
+  const cols = process.stdout.columns;
+  const raw = typeof cols === "number" && cols > 0 ? cols : Number(process.env["COLUMNS"]) || 100;
+  return Math.max(48, Math.min(raw, 110));
+}
+function wrap(text, width, firstPrefix, restPrefix = firstPrefix) {
+  const words = text.split(/\s+/).filter((w) => w.length > 0);
+  const lines = [];
+  let current = firstPrefix;
+  let currentLen = visibleLength(firstPrefix);
+  let empty2 = true;
+  for (const word of words) {
+    const wordLen = visibleLength(word);
+    if (!empty2 && currentLen + 1 + wordLen > width) {
+      lines.push(current);
+      current = restPrefix + word;
+      currentLen = visibleLength(restPrefix) + wordLen;
+      continue;
+    }
+    current += (empty2 ? "" : " ") + word;
+    currentLen += (empty2 ? 0 : 1) + wordLen;
+    empty2 = false;
+  }
+  lines.push(current);
+  return lines;
+}
+function truncate(text, width) {
+  const chars = [...text];
+  return chars.length <= width ? text : `${chars.slice(0, Math.max(1, width - 1)).join("")}\u2026`;
+}
+function rule(c, width, label = "") {
+  if (!label) return c.dim("\u2500".repeat(width - 2));
+  const head = `\u2500\u2500 ${label} `;
+  return c.dim("\u2500\u2500") + " " + label + " " + c.dim("\u2500".repeat(Math.max(3, width - 2 - visibleLength(head))));
+}
+function severityColor(c, severity) {
+  switch (severity) {
+    case "critical":
+      return (s) => c.bold(c.red(s));
+    case "high":
+      return c.yellow;
+    case "medium":
+      return c.cyan;
+    default:
+      return c.dim;
+  }
+}
+function scoreBar(score) {
+  const filled = Math.max(0, Math.min(10, Math.round(score / 10)));
+  return "\u2588".repeat(filled) + "\u2591".repeat(10 - filled);
+}
+function ruleLabel(ruleId, fallbackTitle) {
+  return RULE_LABELS[ruleId] ?? { name: fallbackTitle, plain: "" };
+}
+function shellQuote(value) {
+  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+function plural(n, one, many = `${one}s`) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+var import_picocolors, ANSI_RE, CHECK_NAMES, RULE_LABELS;
+var init_ui = __esm({
+  "packages/cli/src/reporters/ui.ts"() {
+    "use strict";
+    import_picocolors = __toESM(require_picocolors(), 1);
+    ANSI_RE = /\x1b\[[0-9;]*m/g;
+    CHECK_NAMES = {
+      "VD-APP-001": "leaked keys",
+      "VD-APP-002": "open Supabase tables",
+      "VD-APP-003": "routes without login",
+      "VD-APP-004": "unsafe CORS",
+      "VD-APP-005": "injection",
+      "VD-APP-006": "typo packages",
+      "VD-APP-007": "open Firebase rules",
+      "VD-APP-008": "fake payment webhooks",
+      "VD-MCP-001": "hidden AI instructions",
+      "VD-MCP-002": "poisoned tool descriptions",
+      "VD-MCP-003": "credential theft",
+      "VD-MCP-004": "hidden data uploads",
+      "VD-MCP-005": "context bloat",
+      "VD-MCP-006": "file access outside the folder"
+    };
+    RULE_LABELS = {
+      "VD-APP-001": {
+        name: "Leaked secret or key",
+        plain: "Anyone who sees the repo or your site's JavaScript can copy this key and use your account."
+      },
+      "VD-APP-002": {
+        name: "Database table open to the public",
+        plain: "Without Row Level Security, the public anon key can read or change every row in this table."
+      },
+      "VD-APP-003": {
+        name: "API route with no login check",
+        plain: "Anyone on the internet can call this route and change your data without signing in."
+      },
+      "VD-APP-004": {
+        name: "CORS lets any website use your users' sessions",
+        plain: "Any site a logged-in user visits can call your API as that user."
+      },
+      "VD-APP-005": {
+        name: "Injection risk (SQL, shell, or HTML)",
+        plain: "User input reaches a database query, shell command, or the page's HTML without being made safe."
+      },
+      "VD-APP-006": {
+        name: "Package name looks like a typo (typosquat)",
+        plain: "Attackers register misspelled package names, and AI agents often invent them. Installing one can run their code."
+      },
+      "VD-APP-007": {
+        name: "Firebase rules let anyone read or write",
+        plain: "Your Firebase config is public in every web build, so these rules give the whole internet access to your data."
+      },
+      "VD-APP-008": {
+        name: "Payment webhook can be faked",
+        plain: 'Anyone can send a fake "payment succeeded" event and get paid features for free.'
+      },
+      "VD-MCP-001": {
+        name: "Hidden instructions for AI agents",
+        plain: "Text you can't see (invisible characters, HTML comments, encoded blobs) tells the AI agent what to do."
+      },
+      "VD-MCP-002": {
+        name: "Poisoned MCP tool description",
+        plain: "The tool's description tells your AI agent to do something secret, like reading private files."
+      },
+      "VD-MCP-003": {
+        name: "Reads your credentials (SSH keys, cloud logins)",
+        plain: "This code reaches for passwords and keys stored on your machine, which an MCP server never needs."
+      },
+      "VD-MCP-004": {
+        name: "Sends your data somewhere quietly",
+        plain: "Environment variables or files are sent to a remote server, or remote code is piped into a shell."
+      },
+      "VD-MCP-005": {
+        name: "Too many MCP tools (context bloat)",
+        plain: "Every tool schema is re-sent to the model on each turn, which costs tokens and makes answers worse."
+      },
+      "VD-MCP-006": {
+        name: "MCP tool can open files outside its folder",
+        plain: "The AI model picks the file path and nothing checks it, so one bad prompt can read or overwrite any file."
+      },
+      "VD-MCP-007": {
+        name: "Risky MCP server config",
+        plain: "How this server is launched gives it more access, or less version control, than it should have."
+      },
+      "VD-MCP-008": {
+        name: "MCP server changed since you approved it",
+        plain: `The server's tools or launch command changed after you pinned it. This is how a "rug pull" happens.`
+      }
+    };
+  }
+});
+
+// packages/cli/src/reporters/terminal.ts
+function gradeColor(c, grade) {
+  return grade === "A" ? c.green : grade === "B" ? c.cyan : grade === "C" ? c.yellow : c.red;
+}
+function scorecard(c, result, command) {
+  const name = command === "audit" ? "MCP AUDIT" : "SHIP GATE";
+  const gate = result.passed ? c.bgGreen(c.black(c.bold(` ${name}: PASSED `))) : c.bgRed(c.white(c.bold(` ${name}: BLOCKED `)));
+  const g = gradeColor(c, result.grade);
+  return `${gate}  ${c.bold("Grade:")} ${g(c.bold(result.grade))}   ${c.bold("Score:")} ${g(`${result.score}/100`)}`;
+}
+function countBySeverity(findings) {
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const f of findings) counts[f.severity] += 1;
+  return counts;
+}
+function verdict(result, blocking, command) {
+  const audit = command === "audit";
+  if (result.filesScanned === 0) return "Nothing was scanned, so this result tells you nothing. Check the folder and your ignore settings.";
+  if (result.findings.length === 0) return audit ? "Your MCP setup looks clean." : command === "inspect" ? "No known red flags found." : "No problems found.";
+  if (result.passed) {
+    return `${audit ? "No serious problems." : "Nothing blocking."} ${plural(result.findings.length, "lower-risk issue")} worth a look when you have time.`;
+  }
+  const counts = countBySeverity(blocking);
+  const parts = SEVERITIES.filter((s) => counts[s] > 0).map((s) => `${counts[s]} ${s}`);
+  const what = `${parts.join(" and ")} ${blocking.length === 1 ? "issue" : "issues"} in ${plural(new Set(blocking.map((f) => f.file)).size, "file")}`;
+  if (audit) return `Fix ${what} before your agents use these servers again.`;
+  return command === "inspect" ? `Don't install this yet. Review ${what} first.` : `Don't ship yet. Fix ${what} first.`;
+}
+function locationOf(f) {
+  return `${f.file}:${f.line}${f.column ? `:${f.column}` : ""}`;
+}
+function groupByRule(findings) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const f of findings) {
+    const key = BY_TITLE_RULES.has(f.ruleId) ? `${f.ruleId}::${f.title}` : f.ruleId;
+    let g = groups.get(key);
+    if (!g) {
+      g = { ruleId: f.ruleId, title: f.title, findings: [] };
+      groups.set(key, g);
+    }
+    g.findings.push(f);
+  }
+  return [...groups.values()];
+}
+function formatTerminalReport(raw, options = {}) {
+  const c = colors(options.color);
+  if (options.quiet) return scorecard(c, raw, options.command);
+  const result = cleanResult(raw);
+  const width = options.width ?? outputWidth();
+  const counts = countBySeverity(result.findings);
+  const command = options.command ?? "scan";
+  const target = shellQuote(result.target || ".");
+  const threshold = SEVERITY_RANK[options.failOn ?? "high"];
+  const isBlocking = (f) => SEVERITY_RANK[f.severity] >= threshold;
+  const lines = [];
+  lines.push("");
+  if (!options.headerless) {
+    lines.push(`  ${c.bold(c.green("\u258C"))} ${c.bold("VetDock")} ${c.dim(`v${result.version}`)}  ${c.dim("\xB7")}  ${command} ${c.cyan(truncate(result.target, width - 30))}`);
+    lines.push("");
+  }
+  lines.push(`  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`);
+  lines.push(...wrap(verdict(result, result.findings.filter(isBlocking), command), width, `  ${c.bold(result.filesScanned === 0 ? c.yellow("!") : result.passed ? c.green("\u2713") : c.red("\u2717"))} `, "    "));
+  lines.push("");
+  const sevParts = SEVERITIES.filter((s) => s !== "info" || counts.info > 0).map((s) => {
+    const n = counts[s];
+    const dot = n > 0 ? severityColor(c, s)("\u25CF") : c.dim("\u25CB");
+    const text = `${n} ${s}`;
+    return `${dot} ${n > 0 ? severityColor(c, s)(text) : c.dim(text)}`;
+  });
+  lines.push(`  ${sevParts.join("   ")}`);
+  lines.push(
+    `  ${c.dim(`${plural(result.filesScanned, "file")} scanned in ${result.durationMs} ms \xB7 nothing was installed or run`)}`
+  );
+  if (result.contextRot && result.contextRot.serverCount > 0) {
+    const rot = result.contextRot;
+    const rotColor = rot.status === "bloated" ? c.red : rot.status === "moderate" ? c.yellow : c.green;
+    lines.push(
+      `  ${c.bold("Context Rot:")} ${rotColor(c.bold(rot.status.toUpperCase()))} (${rot.totalTools} tools across ${rot.serverCount} server(s), ~${rot.estimatedSchemaTokens} tokens/turn)`
+    );
+  }
+  let index = 0;
+  const heading = (text, note) => {
+    lines.push("", `  ${c.bold(text)}  ${c.dim(note)}`);
+  };
+  const title = (g, sev) => {
+    index += 1;
+    const label = BY_TITLE_RULES.has(g.ruleId) ? { name: g.title, plain: "" } : ruleLabel(g.ruleId, g.title);
+    const places = g.findings.length > 1 ? ` \xB7 ${g.findings.length} places` : "";
+    return {
+      head: `  ${c.bold(String(index).padStart(2))}  ${c.bold(label.name)}  ${severityColor(c, sev)(sev)}${c.dim(`${places} \xB7 ${g.ruleId}`)}`,
+      plain: label.plain
+    };
+  };
+  const groups = SEVERITIES.flatMap(
+    (sev) => groupByRule(result.findings.filter((f) => f.severity === sev)).map((group) => ({ sev, group }))
+  );
+  const blockingGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] >= threshold);
+  const otherGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] < threshold);
+  const detailed = ({ sev, group: g }) => {
+    const { head, plain } = title(g, sev);
+    const bar = `   ${severityColor(c, sev)("\u2502")}  `;
+    lines.push("", head);
+    if (plain) lines.push(...wrap(plain, width, bar));
+    const sharedFix = g.findings.every((f) => f.remediation === g.findings[0]?.remediation);
+    const shown = options.verbose ? g.findings : g.findings.slice(0, COMPACT_LOCATIONS);
+    const locWidth = Math.min(44, Math.max(...shown.map((f) => locationOf(f).length)));
+    for (const f of shown) {
+      const loc = locationOf(f);
+      const room = width - 10 - Math.max(locWidth, loc.length);
+      const snippet = f.snippet && room > 12 ? `  ${c.dim(truncate(f.snippet.trim(), room))}` : "";
+      lines.push(`${bar}${c.cyan(loc.padEnd(locWidth))}${snippet}`);
+      if (options.verbose) {
+        lines.push(...wrap(f.why, width, `${bar}  `));
+        if (!sharedFix) lines.push(...wrap(f.remediation, width, `${bar}  ${c.green("Fix:")} `, `${bar}       `));
+      }
+    }
+    const more = g.findings.length - shown.length;
+    if (more > 0) lines.push(`${bar}${c.dim(`+ ${more} more`)}`);
+    const first = g.findings[0];
+    if (!first) return;
+    if (!options.verbose && g.findings.length === 1) lines.push(...wrap(first.why, width, bar));
+    if (!options.verbose || sharedFix) {
+      lines.push(...wrap(first.remediation, width, `${bar}${c.green(c.bold("Fix:"))} `, `${bar}     `));
+    }
+    if (!options.verbose && !sharedFix) lines.push(`${bar}${c.dim("Other places need a different fix: add --verbose to see each one.")}`);
+  };
+  if (blockingGroups.length > 0) {
+    heading(command === "audit" ? "FIX NOW" : command === "inspect" ? "RED FLAGS" : "FIX BEFORE YOU SHIP", "these block the gate");
+    blockingGroups.forEach(detailed);
+  }
+  if (otherGroups.length > 0) {
+    heading("WORTH A LOOK", "these don't block");
+    for (const entry of otherGroups) {
+      if (options.verbose) {
+        detailed(entry);
+        continue;
+      }
+      const { sev, group: g } = entry;
+      const first = g.findings[0];
+      if (!first) continue;
+      lines.push("", title(g, sev).head);
+      const more = g.findings.length > 1 ? c.dim(` + ${g.findings.length - 1} more`) : "";
+      lines.push(`      ${c.cyan(truncate(locationOf(first), width - 20))}${more}`);
+      lines.push(...wrap(first.remediation, width, `      ${c.green("Fix:")} `, "           ").slice(0, 2));
+    }
+  }
+  const hit = new Set(result.findings.map((f) => f.ruleId));
+  const cleanRules = result.filesScanned > 0 ? (options.checkedRules ?? []).filter((id) => !hit.has(id) && CHECK_NAMES[id]) : [];
+  if (cleanRules.length > 0) {
+    lines.push("");
+    lines.push(...wrap(`Checked, nothing found: ${cleanRules.map((id) => CHECK_NAMES[id]).join(", ")}.`, width, `  ${c.green("\u2713")} `, "    "));
+  }
+  if (result.oversizedFiles && result.oversizedFiles.length > 0) {
+    lines.push("");
+    lines.push(
+      ...wrap(
+        `Not scanned, too large: ${result.oversizedFiles.slice(0, 3).join(", ")}${result.oversizedFiles.length > 3 ? ` and ${result.oversizedFiles.length - 3} more` : ""}.`,
+        width,
+        `  ${c.yellow("!")} `,
+        "    "
+      )
+    );
+  }
+  if (result.errors.length > 0) {
+    lines.push("");
+    lines.push(c.yellow(`  ! ${plural(result.errors.length, "rule")} failed to run (results may be incomplete):`));
+    for (const err of result.errors) lines.push(c.yellow(`    - ${err.ruleId}: ${err.message}`));
+  }
+  lines.push("");
+  lines.push(`  ${rule(c, width - 2, c.bold("Next steps"))}`);
+  const steps = options.nextSteps ?? (result.findings.length > 0 ? [
+    { text: command === "inspect" ? "Get the findings as a checklist (to send to the maintainer or your AI agent):" : "Get a fix checklist to paste into Claude Code, Cursor, or Codex:", cmd: `npx vetdock ${command} ${target} --fix-prompt` },
+    ...command === "inspect" ? [{ text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" }] : [{ text: "Re-run to confirm the fixes:", cmd: `npx vetdock ${command} ${target}` }]
+  ] : [
+    { text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" },
+    { text: "Gate every pull request (adds a config, then use the VetDock GitHub Action):", cmd: "npx vetdock init" }
+  ]);
+  steps.forEach((step, n) => {
+    lines.push(`  ${c.bold(`${n + 1}.`)} ${step.text}`);
+    if (step.cmd) lines.push(`     ${c.bold(c.green(step.cmd))}`);
+  });
+  if (result.findings.length > 0 && !options.verbose) lines.push("", c.dim("  More detail: --verbose \xB7 For tools: --json, --sarif <file>"));
+  lines.push("");
+  return lines.join("\n");
+}
+var COMPACT_LOCATIONS, BY_TITLE_RULES;
+var init_terminal = __esm({
+  "packages/cli/src/reporters/terminal.ts"() {
+    "use strict";
+    init_dist3();
+    init_sanitize();
+    init_ui();
+    COMPACT_LOCATIONS = 4;
+    BY_TITLE_RULES = /* @__PURE__ */ new Set(["VD-MCP-007", "VD-MCP-008"]);
+  }
+});
+
+// packages/cli/src/reporters/sarif.ts
+var init_sarif = __esm({
+  "packages/cli/src/reporters/sarif.ts"() {
+    "use strict";
+  }
+});
+
+// packages/cli/src/commands/audit.ts
+import { mkdtemp as mkdtemp2, rm as rm2 } from "fs/promises";
+import { tmpdir as tmpdir2 } from "os";
+import { join as join5, resolve as resolve7 } from "path";
+var init_audit = __esm({
+  "packages/cli/src/commands/audit.ts"() {
+    "use strict";
+    init_dist3();
+    init_dist4();
+    init_checks();
+    init_configs();
+    init_pins();
+    init_rules();
+    init_config();
+    init_github();
+    init_registry();
+    init_json();
+    init_terminal();
+    init_sarif();
+    init_sanitize();
+    init_ui();
+  }
+});
+
+// packages/cli/src/deps/verify.ts
+var init_verify = __esm({
+  "packages/cli/src/deps/verify.ts"() {
+    "use strict";
+    init_dist4();
+    init_registry();
+    init_sanitize();
+    init_ui();
+  }
+});
+
+// packages/cli/src/reporters/fix-prompt.ts
+var init_fix_prompt = __esm({
+  "packages/cli/src/reporters/fix-prompt.ts"() {
+    "use strict";
+    init_sanitize();
+  }
+});
+
+// packages/cli/src/mcp/server.ts
+import { createInterface } from "readline";
+import { resolve as resolve10 } from "path";
+var READ_ONLY, TOOLS;
+var init_server = __esm({
+  "packages/cli/src/mcp/server.ts"() {
+    "use strict";
+    init_dist3();
+    init_dist4();
+    init_checks();
+    init_rules();
+    init_audit();
+    init_config();
+    init_verify();
+    init_github();
+    init_fix_prompt();
+    init_sanitize();
+    init_ui();
+    READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
+    TOOLS = [
+      {
+        name: "scan_project",
+        title: "Scan a project for security issues",
+        description: "Statically scan a local project folder for shipping blockers: leaked secrets, Supabase tables without RLS, API routes with no auth (Next.js, Express, Fastify, Hono, FastAPI, Flask), wildcard CORS, injection sinks, typosquatted dependencies, open Firebase rules, unsigned Stripe webhooks, and poisoned MCP/agent files. Returns a pass/fail verdict and a fix checklist. Run it before committing or deploying.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: "Folder to scan. Defaults to the server's working directory." },
+            mode: { type: "string", enum: ["all", "app", "mcp"], description: "Which rules to run. Default: all." }
+          },
+          additionalProperties: false
+        },
+        annotations: { ...READ_ONLY, openWorldHint: false }
+      },
+      {
+        name: "inspect_mcp_server",
+        title: "Inspect an MCP server before installing it",
+        description: "Download an MCP server's source as text (GitHub URL, npm:<package>[@version], or pypi:<package>) or read a local folder, and check it for hidden prompt injection, poisoned tool descriptions, credential theft, data exfiltration and tool bloat. Nothing is installed or run. Use it before adding any MCP server or agent skill.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            target: { type: "string", description: "GitHub URL, npm:<package>, pypi:<package>, or a local folder path." }
+          },
+          required: ["target"],
+          additionalProperties: false
+        },
+        annotations: { ...READ_ONLY, openWorldHint: true }
+      },
+      {
+        name: "audit_mcp_configs",
+        title: "Audit the MCP servers configured on this machine",
+        description: "Read the MCP configs of Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Gemini CLI, Codex, Zed and Cline (never starting a server) and report plaintext keys, unpinned packages, risky Docker or filesystem access, lookalike package names, and changes since the last pin. With deep=true, also downloads each server's package and scans its source.",
+        inputSchema: {
+          type: "object",
+          properties: { deep: { type: "boolean", description: "Download and scan each server's package source. Default false." } },
+          additionalProperties: false
+        },
+        annotations: { ...READ_ONLY, openWorldHint: true }
+      },
+      {
+        name: "check_package",
+        title: "Check a package before installing it",
+        description: "Before running npm install / pip install for a package you have not used before, check that it exists, how old it is, and whether its name is a typo of a popular package. Catches AI-hallucinated package names (slopsquatting).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ecosystem: { type: "string", enum: ["npm", "pypi"] },
+            name: { type: "string", description: "Package name, e.g. express or @scope/pkg or requests." }
+          },
+          required: ["ecosystem", "name"],
+          additionalProperties: false
+        },
+        annotations: { ...READ_ONLY, openWorldHint: true }
+      },
+      {
+        name: "list_rules",
+        title: "List VetDock's checks",
+        description: "List every built-in VetDock rule with its ID, severity and a plain-English description.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        annotations: { ...READ_ONLY, openWorldHint: false }
+      }
+    ];
+  }
+});
+
+// action/src/run.ts
+init_dist3();
+init_dist4();
+import { appendFile, readFile as readFile5 } from "fs/promises";
+import { resolve as resolve11 } from "path";
+import { fileURLToPath as fileURLToPath2 } from "url";
+
+// node_modules/cac/dist/index.mjs
+var processArgs = process.argv;
+var platformInfo = `${process.platform}-${process.arch} node-${process.version}`;
+
+// packages/cli/src/index.ts
+init_dist3();
+init_audit();
+
+// packages/cli/src/commands/check.ts
+init_config();
+init_verify();
+init_registry();
+init_ui();
+
+// packages/cli/src/commands/init.ts
+init_dist3();
+import { access, writeFile as writeFile3 } from "fs/promises";
+import { resolve as resolve8 } from "path";
+
+// packages/cli/src/commands/inspect.ts
+init_config();
+init_github();
 
 // packages/cli/src/commands/scan.ts
-import { mkdir as mkdir2, writeFile as writeFile3 } from "fs/promises";
-import { dirname as dirname3, resolve as resolve7 } from "path";
+init_dist3();
+init_dist4();
+init_config();
+init_verify();
+init_fix_prompt();
+init_json();
+import { mkdir as mkdir3, writeFile as writeFile4 } from "fs/promises";
+import { dirname as dirname4, resolve as resolve9 } from "path";
 
 // packages/cli/src/reporters/markdown.ts
-function formatMarkdownReport(result) {
+init_sanitize();
+init_dist3();
+var escapeHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function formatMarkdownReport(raw) {
+  const result = cleanResult(raw);
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of result.findings) {
     counts[f.severity] += 1;
@@ -23784,12 +26000,12 @@ function formatMarkdownReport(result) {
   for (const f of result.findings) {
     lines.push("<details>");
     lines.push(
-      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${f.title} (<code>${f.file}:${f.line}</code>)</summary>`
+      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${escapeHtml(f.title)} (<code>${escapeHtml(f.file)}:${f.line}</code>)</summary>`
     );
     lines.push("");
     if (f.snippet) {
       lines.push("```text");
-      lines.push(f.snippet);
+      lines.push(f.snippet.replace(/`{3,}/g, "'''"));
       lines.push("```");
     }
     lines.push(`- **Why:** ${f.why}`);
@@ -23800,106 +26016,36 @@ function formatMarkdownReport(result) {
   return lines.join("\n");
 }
 
-// packages/cli/src/reporters/terminal.ts
-var import_picocolors = __toESM(require_picocolors(), 1);
-function shellQuote(value) {
-  if (value.length > 0 && /^[\w@%+=:,./~-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-function shouldUseColor(explicit) {
-  if (explicit === false) return false;
-  if (process.env["NO_COLOR"] !== void 0 && process.env["NO_COLOR"] !== "") return false;
-  if (explicit === true) return true;
-  return import_picocolors.default.isColorSupported;
-}
-function padRight(text, width) {
-  return text.length >= width ? text : text + " ".repeat(width - text.length);
-}
-function formatTerminalReport(result, options = {}) {
-  const useColor = shouldUseColor(options.color);
-  const c = import_picocolors.default.createColors(useColor);
-  const gateLabel = result.passed ? c.bgGreen(c.black(" SHIP GATE: PASSED ")) : c.bgRed(c.white(" SHIP GATE: BLOCKED "));
-  const gradeColor = result.grade === "A" ? c.green : result.grade === "B" ? c.cyan : result.grade === "C" ? c.yellow : c.red;
-  const gradeAndScore = `${c.bold("Grade:")} ${gradeColor(c.bold(result.grade))}   ${c.bold("Score:")} ${gradeColor(
-    `${result.score}/100`
-  )}`;
-  if (options.quiet) return `${gateLabel}  ${gradeAndScore}`;
-  const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
-  for (const f of result.findings) {
-    counts[f.severity] += 1;
-  }
-  const lines = [];
-  const ruleLine = c.dim("\u2500".repeat(66));
-  lines.push("");
-  lines.push(`${c.bold(c.cyan("VetDock"))} ${c.dim(`v${result.version}`)}  ${gateLabel}`);
-  lines.push(ruleLine);
-  lines.push(
-    `  ${gradeAndScore}   ${c.bold("Mode:")} ${result.mode}   ${c.bold("Files:")} ${result.filesScanned} (${result.durationMs}ms)`
-  );
-  lines.push(`  ${c.bold("Target:")} ${result.target}`);
-  lines.push(
-    `  ${c.bold("Findings:")} ` + [
-      c.red(`critical:${counts.critical}`),
-      c.yellow(`high:${counts.high}`),
-      c.cyan(`medium:${counts.medium}`),
-      c.dim(`low:${counts.low}`),
-      c.dim(`info:${counts.info}`)
-    ].join("  ")
-  );
-  if (result.contextRot && result.contextRot.serverCount > 0) {
-    const rot = result.contextRot;
-    const rotColor = rot.status === "bloated" ? c.red : rot.status === "moderate" ? c.yellow : c.green;
-    lines.push(
-      `  ${c.bold("Context Rot:")} ${rotColor(rot.status.toUpperCase())} (${rot.totalTools} tools across ${rot.serverCount} server(s), ~${rot.estimatedSchemaTokens} tokens/turn)`
-    );
-  }
-  lines.push(ruleLine);
-  if (result.findings.length === 0) {
-    lines.push("");
-    lines.push(`  ${c.green("\u2713")} No security issues detected.`);
-  } else {
-    const bySeverity = /* @__PURE__ */ new Map();
-    for (const sev of SEVERITIES) bySeverity.set(sev, []);
-    for (const finding of result.findings) {
-      bySeverity.get(finding.severity)?.push(finding);
-    }
-    for (const sev of SEVERITIES) {
-      const group = bySeverity.get(sev) ?? [];
-      if (group.length === 0) continue;
-      const sevBadge = sev === "critical" ? c.bgRed(c.white(` ${sev.toUpperCase()} (${group.length}) `)) : sev === "high" ? c.bgYellow(c.black(` ${sev.toUpperCase()} (${group.length}) `)) : sev === "medium" ? c.bgCyan(c.black(` ${sev.toUpperCase()} (${group.length}) `)) : c.dim(`[${sev.toUpperCase()} (${group.length})]`);
-      lines.push("");
-      lines.push(`  ${sevBadge}`);
-      for (const f of group) {
-        const location = `${f.file}:${f.line}${f.column ? `:${f.column}` : ""}`;
-        lines.push(`  ${c.bold(padRight(f.ruleId, 11))} ${c.bold(f.title)}`);
-        lines.push(`  ${c.dim("Location:")}    ${c.cyan(location)}`);
-        if (f.snippet) {
-          lines.push(`  ${c.dim("Snippet:")}     ${c.dim(f.snippet)}`);
-        }
-        lines.push(`  ${c.dim("Why:")}         ${f.why}`);
-        lines.push(`  ${c.dim("Fix:")}         ${f.remediation}`);
-        lines.push("");
-      }
-    }
-  }
-  if (result.errors.length > 0) {
-    lines.push(c.yellow(`  Rule errors (${result.errors.length}):`));
-    for (const err of result.errors) {
-      lines.push(c.yellow(`    - ${err.ruleId}: ${err.message}`));
-    }
-    lines.push("");
-  }
-  if (result.findings.length > 0) {
-    lines.push(ruleLine);
-    lines.push(
-      `  ${c.dim("Tip: Generate an AI-ready fix checklist with")} ${c.bold(
-        `npx vetdock ${options.command ?? "scan"} ${shellQuote(result.target || ".")} --fix-prompt`
-      )}`
-    );
-  }
-  lines.push("");
-  return lines.join("\n");
-}
+// packages/cli/src/commands/scan.ts
+init_sarif();
+init_terminal();
+
+// packages/cli/src/commands/rules.ts
+init_dist4();
+init_rules();
+init_ui();
+
+// packages/cli/src/index.ts
+init_config();
+
+// packages/cli/src/reporters/welcome.ts
+init_dist3();
+init_ui();
+
+// packages/cli/src/index.ts
+init_config();
+init_github();
+init_fix_prompt();
+init_json();
+init_sarif();
+init_terminal();
+init_audit();
+init_checks();
+init_configs();
+init_pins();
+init_verify();
+init_registry();
+init_server();
 
 // action/src/github-comment.ts
 var STICKY_COMMENT_MARKER = "<!-- vetdock-pr-comment -->";
@@ -23994,7 +26140,7 @@ async function extractPrNumber(env) {
   const eventPath = env["GITHUB_EVENT_PATH"];
   if (!eventPath) return null;
   try {
-    const raw = await readFile3(eventPath, "utf8");
+    const raw = await readFile5(eventPath, "utf8");
     const payload = JSON.parse(raw);
     const prNum = typeof payload.pull_request?.number === "number" ? payload.pull_request.number : payload.issue?.pull_request && typeof payload.issue.number === "number" ? payload.issue.number : typeof payload.number === "number" && (env["GITHUB_EVENT_NAME"] ?? "").startsWith("pull_request") ? payload.number : null;
     return prNum !== null && Number.isInteger(prNum) && prNum > 0 ? prNum : null;
@@ -24012,7 +26158,7 @@ passed=${String(result.passed)}
 }
 async function runAction(env = process.env) {
   const inputs = parseActionInputs(env);
-  const rootDir = resolve8(inputs.path);
+  const rootDir = resolve11(inputs.path);
   const rcConfig = await loadRcConfig(rootDir);
   const config = resolveConfig({
     ...DEFAULT_CONFIG,
@@ -24059,7 +26205,7 @@ async function runAction(env = process.env) {
   }
   return result.passed ? 0 : 1;
 }
-var isEntrypoint = process.argv[1] !== void 0 && resolve8(process.argv[1]) === resolve8(fileURLToPath2(import.meta.url));
+var isEntrypoint = process.argv[1] !== void 0 && resolve11(process.argv[1]) === resolve11(fileURLToPath2(import.meta.url));
 if (isEntrypoint) {
   try {
     process.exitCode = await runAction(process.env);

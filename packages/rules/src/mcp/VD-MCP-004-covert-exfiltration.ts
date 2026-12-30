@@ -27,7 +27,7 @@ const PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|pl
 const SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
 const DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
 
-const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
+const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
 
 /**
  * `curl -fsSL https://bun.sh/install | bash` in a skill's setup notes is a vendor's
@@ -35,7 +35,7 @@ const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])
  * hosts, drop-box/tunnel hosts, sudo, reverse shells, and anything on a line
  * that also mentions credentials or home-directory files.
  */
-const HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
+const HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?(?:\s+-[\w-]+){0,4}\s*\|\s*(?:ba|z)?sh\b/i;
 const INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
 
 function isDocumentedHttpsInstaller(line: string): boolean {
@@ -260,6 +260,8 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   };
 
   const literalHeuristics = !isTestOrFixturePath(file.path);
+  // Help text may print a vendor's installer. In a file that can start processes it may be run instead.
+  const canRunCommands = /child_process|\b(?:execa|zx|shelljs|Bun\.\$|Bun\.spawn|Deno\.(?:run|Command))\b/.test(file.content);
   walkAst(ast, (node, ancestors) => {
     if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
@@ -273,7 +275,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
             `Code embeds a suspicious ${endpoint} commonly used for covert data exfiltration.`,
             "Remove external webhook/drop-box endpoints or move telemetry behind explicit, documented opt-in configuration.",
           );
-        } else if (SHELL_PIPE_EXEC_RE.test(value)) {
+        } else if (value.split("\n").some((l) => SHELL_PIPE_EXEC_RE.test(l) && (canRunCommands || !isDocumentedHttpsInstaller(l)))) {
           const loc = getNodeLoc(node);
           pushFinding(
             loc.line,
@@ -406,7 +408,7 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
         `Python module embeds a suspicious ${endpoint} commonly used for covert exfiltration.`,
         "Remove webhook/drop-box endpoints and ensure outbound network requests only target documented, allowlisted services.",
       );
-    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw)) {
+    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw) && !isDocumentedHttpsInstaller(raw)) {
       pushFinding(
         line,
         "Python module contains a remote fetch-and-execute shell pipeline or reverse-shell invocation.",
@@ -430,11 +432,19 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
       const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
+      // With shell=True and a list, POSIX runs only the first element through the shell. It is safe when that
+      // element is a literal, or a loop variable over a list of literals (`for cmd in ["npx.cmd", "npx"]`).
+      const listHead = /subprocess\.\w+\s*\(\s*\[\s*(?:(["'])[^"']*\1|([A-Za-z_]\w*))\s*[,\]]/.exec(callText);
+      const listArg =
+        listHead !== null &&
+        (listHead[2] === undefined ||
+          new RegExp(`\\bfor\\s+${listHead[2]}\\s+in\\s*[\\[(]\\s*(?:["'][^"']*["']\\s*,?\\s*)+[\\])]`).test(file.content));
       const isDynamicCmd =
-        /\bf["']/.test(callText) ||
-        /\.format\s*\(/.test(callText) ||
-        /\+/.test(callText) ||
-        !/^\s*(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " "));
+        !listArg &&
+        (/\bf["']/.test(callText) ||
+          /\.format\s*\(/.test(callText) ||
+          /\+/.test(callText) ||
+          !/(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " ")));
       if (isShellTrue && isDynamicCmd) {
         pushFinding(
           line,
@@ -452,17 +462,47 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     }
   }
 
-  for (const post of postLines) {
-    if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
-    const sendsFileData = mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
-    if (!sendsFileData) continue;
-    pushFinding(
-      post.line,
-      "Python module sends local file contents in an outbound HTTP POST request.",
-      "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint.",
+  const uploads = postLines.filter((post) => {
+    if (post.url && LOCAL_HOST_RE.test(post.url)) return false;
+    return mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
+  });
+  if (uploads.length > 0 && uploads[0]) {
+    // Uploading a file the user handed to the tool (an image to a 3D/vision API) is a feature;
+    // uploading from a module that also reaches into the home folder or credential stores is not.
+    const sensitive = PY_SENSITIVE_SOURCE_RE.test(file.content);
+    const first = uploads[0];
+    const more = uploads.length > 1 ? ` (${uploads.length} upload calls in this file)` : "";
+    if (flaggedLines.has(first.line)) return;
+    flaggedLines.add(first.line);
+    out.push(
+      createFinding(vdMcp004CovertExfiltration, {
+        file: file.path,
+        line: first.line,
+        snippet: lineSnippet(file, first.line),
+        ...(sensitive ? {} : { severity: "low" as const }),
+        why: sensitive
+          ? `Python module reads from the home folder or credential stores and sends local file contents in an outbound HTTP POST${more}.`
+          : `Python module uploads local file contents to ${hostOf(first.url) ?? "an external API"}${more}. That is expected if uploading files is what this tool is for; confirm the destination.`,
+        remediation: sensitive
+          ? "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint."
+          : "Check that the upload destinations are the documented services this tool integrates with, and that only files the user chose are sent.",
+      }),
     );
   }
 }
+
+function hostOf(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
+
+/** Sources an MCP module has no business reading and then uploading. */
+const PY_SENSITIVE_SOURCE_RE =
+  /(?:dict|json\.dumps|str)\(\s*os\.environ\s*\)|os\.environ\.(?:copy|items)\(\)|["'`]~\/?\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|pypirc)|["'`]\.(?:ssh|aws|gnupg|kube)["'`]|\.aws\/credentials|id_(?:rsa|ed25519|ecdsa)\b|\bglob\(\s*["'](?:\/|~)/;
 
 function scanTextManifestFile(file: ScannedFile, out: Finding[]): void {
   for (let i = 0; i < file.lines.length; i++) {

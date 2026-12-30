@@ -1,0 +1,12 @@
+{
+  "name": "vulnerable-vibe-app",
+  "private": true,
+  "description": "Synthetic VetDock canary. Never install or deploy.",
+  "dependencies": {
+    "next": "^15.0.0",
+    "react": "^19.0.0",
+    "@supabase/supabase-js": "^2.45.0",
+    "stripe": "^17.0.0",
+    "reactdom": "^19.0.0"
+  }
+}

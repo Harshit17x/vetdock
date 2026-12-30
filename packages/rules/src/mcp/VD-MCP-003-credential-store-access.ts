@@ -146,7 +146,9 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
     if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
       const value = staticStringValue(node);
       if (value !== null) {
-        const label = matchCredentialPath(value);
+        // `[".ssh", ".gnupg", ".aws", …]`: a bare folder name in a list is a skip-list, not a read.
+        const listed = ancestors.at(-1)?.type === "ArrayExpression" && !/[\\/]/.test(value);
+        const label = listed ? null : matchCredentialPath(value);
         if (label) {
           flagLine(
             node,

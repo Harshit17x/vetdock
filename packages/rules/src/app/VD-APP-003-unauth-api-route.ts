@@ -12,6 +12,7 @@ import {
 } from "../utils/ast.js";
 import { createFinding, type FindingInput } from "../utils/findings.js";
 import { isTestOrFixturePath } from "../utils/paths.js";
+import { analyzePythonRoutes, hasExternalPythonRouterAuth, hasGlobalNinjaAuth, usesNinjaRouter } from "./python-routes.js";
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const EXPRESS_MUTATION_METHODS = new Set(["post", "put", "patch", "delete"]);
@@ -96,7 +97,7 @@ const AUTH_EXACT_NAMES = new Set([
 
 /** `getCurrentUser`, `requireUser`, `getSessionUser`, `getLoggedInUser`, `requireSession`, `getKindeServerSession`. */
 const AUTH_HELPER_RE =
-  /^(?:(?:get|require|ensure|assert|check|validate|verify|load|with)(?:current|session|signedin|loggedin|authed|authenticated)?(?:user|session|viewer|principal)|get\w*session)$/;
+  /^(?:(?:get|require|ensure|assert|check|validate|verify|load|with)(?:current|session|signedin|loggedin|authed|authenticated)?(?:user|session|viewer|principal)|get\w*session|(?:get|require|load)(?:server|current|session)(?:user)?profile)$/;
 
 /** Receivers whose `.verify(...)` is a token / signature check (`jwt.verify`, `jose.jwtVerify`, `wh.verify`). */
 const VERIFY_RECEIVER_RE = /(?:jwt|jose|jws|token|webhook|svix|wh|signature|hmac|crypto|verifier)/i;
@@ -354,6 +355,8 @@ function isWriteCall(
     return false;
   }
   if (LLM_CREATE_CHAIN_RE.test(callee)) return false;
+  // Starting a checkout or payment is a public action by design: the payment itself is what gets verified.
+  if (/stripe\.(?:checkout\.sessions|paymentintents|setupintents)\.create$/.test(lowerFull)) return false;
   if (EXTRA_WRITE_NAMES.has(seg)) return true;
 
   if (seg === "set" && !lowerFull.includes(".update") && !lowerFull.includes("db.") && !lowerFull.includes("tx.")) {
@@ -562,9 +565,33 @@ export const vdApp003UnauthApiRoute: Rule = {
   severity: "high",
   category: "auth-rls",
   modes: ["app"],
-  fileTags: ["js-ts"],
+  fileTags: ["js-ts", "python"],
   run(ctx): readonly Finding[] {
     const findings: Finding[] = [];
+
+    // FastAPI / Flask handlers: decorator + indentation analysis (no Python parser needed).
+    const pythonExternalAuth = hasExternalPythonRouterAuth(ctx.files);
+    const ninjaAuth = hasGlobalNinjaAuth(ctx.files);
+    for (const file of ctx.files) {
+      if (!file.tags.has("python") || isTestOrFixturePath(file.path)) continue;
+      if (ninjaAuth && usesNinjaRouter(file)) continue;
+      for (const hit of analyzePythonRoutes(file, pythonExternalAuth)) {
+        const input: FindingInput = {
+          file: file.path,
+          line: hit.line,
+          snippet: lineSnippet(file, hit.line),
+          why: `${hit.method} route "${hit.route}" writes data without any authentication dependency, decorator, or token check.`,
+          remediation:
+            "Add an auth dependency (FastAPI: Depends(get_current_user) or Security(...); Flask: @login_required / @jwt_required) or reject the request with 401/403 before writing.",
+        };
+        findings.push(
+          createFinding(
+            vdApp003UnauthApiRoute,
+            hit.externalAuth ? { ...input, severity: "medium", why: `${input.why} ${hit.externalAuth}` } : input,
+          ),
+        );
+      }
+    }
     const nextMiddlewareAuth = ctx.files.some(
       (f) => NEXT_MIDDLEWARE_FILE_RE.test(f.path) && MIDDLEWARE_AUTH_SIGNAL_RE.test(f.content),
     );

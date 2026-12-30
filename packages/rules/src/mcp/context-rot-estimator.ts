@@ -214,9 +214,13 @@ function estimatePythonMcpFile(file: ScannedFile): FileContextRotEstimate {
   let toolCount = 0;
   let schemaChars = 0;
   let firstToolLine: number | undefined;
+  // Framework and SDK sources show `@mcp.tool()` usage inside docstrings; those register nothing.
+  const docstrings = [...file.content.matchAll(/("""|''')[\s\S]*?\1/g)].map((d) => [d.index ?? 0, (d.index ?? 0) + d[0].length] as const);
+  const inDocstring = (idx: number): boolean => docstrings.some(([a, b]) => idx > a && idx < b);
 
   PY_TOOL_DECORATOR_RE.lastIndex = 0;
   for (let m = PY_TOOL_DECORATOR_RE.exec(file.content); m !== null; m = PY_TOOL_DECORATOR_RE.exec(file.content)) {
+    if (inDocstring(m.index)) continue;
     toolCount += 1;
     const decArgs = m[2] ?? "";
     schemaChars += decArgs.length;
@@ -231,10 +235,12 @@ function estimatePythonMcpFile(file: ScannedFile): FileContextRotEstimate {
   }
 
   // Handle mcp.add_tool(...) calls if used instead of decorators
-  const addToolRe = /\b[\w.]+\.add_tool\s*\(([^)]*)\)/g;
+  const addToolRe = /\b([\w.]+)\.add_tool\s*\(([^)]*)\)/g;
   for (let m = addToolRe.exec(file.content); m !== null; m = addToolRe.exec(file.content)) {
+    // `self._tool_manager.add_tool(...)` is the framework's own plumbing, not a registered tool.
+    if (inDocstring(m.index) || /(?:^|\.)(?:self|cls)\b|manager/i.test(m[1] ?? "")) continue;
     toolCount += 1;
-    schemaChars += (m[1] ?? "").length + 40;
+    schemaChars += (m[2] ?? "").length + 40;
   }
 
   const estimatedTokens = schemaChars > 0 ? Math.ceil(schemaChars / TOKENS_PER_CHAR_DIVISOR) : 0;
@@ -325,9 +331,25 @@ function dirOf(path: string): string {
  * a Python server in one package are separate processes). Without any package
  * manifest above the file, falls back to its top-level directory.
  */
+const EXAMPLE_DIR_RE = /(?:^|\/)(?:examples?|samples?|snippets|demos?|docs(?:_src)?|conformance|benchmarks?|playground)\//i;
+
+const BUILD_DIR_RE = /(?:^|\/)(?:dist|build)\//;
+const OWN_SERVER_RE = /\b(?:FastMCP|MCPServer|McpServer|Server)\s*\(\s*(?:["'`]|\{\s*name\s*:)/;
+
 function serverKeyOf(file: ScannedFile, roots: ReadonlySet<string>): string {
   const path = file.path.replace(/\\/g, "/");
   const lang = file.tags.has("python") ? "py" : "js";
+  // Example folders hold many small, independent servers: measure each folder on its own
+  // unless it has its own package manifest.
+  if (EXAMPLE_DIR_RE.test(path)) {
+    // An example file that constructs its own server is its own server, even inside a package of examples.
+    if (OWN_SERVER_RE.test(file.content)) return `${path}\0${lang}`;
+    const own = dirOf(path);
+    for (let dir = own; dir !== "" && EXAMPLE_DIR_RE.test(`${dir}/`); dir = dirOf(dir)) {
+      if (roots.has(dir)) return `${dir}\0${lang}`;
+    }
+    return `${path}\0${lang}`;
+  }
   for (let dir = dirOf(path); dir !== ""; dir = dirOf(dir)) {
     if (roots.has(dir)) return `${dir}\0${lang}`;
   }
@@ -366,11 +388,18 @@ export function estimateMcpServers(files: readonly ScannedFile[]): McpServerCont
     else byPackage.set(key, [estimate]);
   }
 
+  // A package that ships both `src/` and `dist/` holds one server twice: measure the source copy.
+  for (const [key, group] of byPackage) {
+    const source = group.filter((e) => !BUILD_DIR_RE.test(e.file));
+    if (source.some((e) => e.toolCount > 0)) byPackage.set(key, source);
+  }
+
   // Sibling files of a confirmed server package may register tools on a server passed in.
   for (const file of candidates) {
     if (!file.tags.has("js-ts")) continue;
     const group = byPackage.get(serverKeyOf(file, roots));
     if (!group || group.some((e) => e.file === file.path)) continue;
+    if (BUILD_DIR_RE.test(file.path) && group.some((e) => !BUILD_DIR_RE.test(e.file))) continue;
     const sibling = estimateJsMcpFile(file, false);
     if (sibling.isMcpServer && sibling.toolCount > 0) group.push(sibling);
   }
@@ -387,10 +416,21 @@ export function estimateMcpServers(files: readonly ScannedFile[]): McpServerCont
     };
   };
 
+  const contentOf = new Map(candidates.map((f) => [f.path, f.content]));
   const servers: McpServerContextRotEstimate[] = [];
   for (const [key, group] of byPackage) {
     const withTools = group.filter((e) => e.toolCount > 0);
-    if (withTools.length > 0) servers.push(toServer(key.slice(0, key.indexOf("\0")), withTools));
+    if (withTools.length === 0) continue;
+    const root = key.slice(0, key.indexOf("\0"));
+    // Several files that each construct their own server are several servers, not one.
+    const own = withTools.filter((e) => OWN_SERVER_RE.test(contentOf.get(e.file) ?? ""));
+    if (own.length >= 2) {
+      const rest = withTools.filter((e) => !own.includes(e));
+      for (const e of own) servers.push(toServer(root, [e]));
+      if (rest.length > 0) servers.push(toServer(root, rest));
+      continue;
+    }
+    servers.push(toServer(root, withTools));
   }
   for (const m of manifests) servers.push(toServer(m.file, [m]));
   return servers.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));

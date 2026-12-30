@@ -10,6 +10,7 @@ import {
   type ScanResult,
   type ScannerConfig,
   type Severity,
+  SEVERITY_RANK,
   VERSION,
 } from "@vetdock/core";
 import { analyzeContextRot } from "@vetdock/rules";
@@ -22,6 +23,7 @@ import {
   parseScanMode,
   selectRules,
 } from "../config.js";
+import { verifyDependencies } from "../deps/verify.js";
 import { formatFixPrompt } from "../reporters/fix-prompt.js";
 import { formatJsonReport } from "../reporters/json.js";
 import { formatMarkdownReport } from "../reporters/markdown.js";
@@ -35,6 +37,8 @@ export interface ScanCommandOptions {
   readonly sarif?: string;
   readonly markdown?: boolean;
   readonly quiet?: boolean;
+  readonly verbose?: boolean;
+  readonly verifyDeps?: boolean;
   readonly staged?: boolean;
   readonly failOn?: string;
   readonly rule?: string | string[];
@@ -52,6 +56,8 @@ export interface ExecuteScanInput {
   readonly defaultMode: ScanMode;
   readonly options: ScanCommandOptions;
   readonly io: CliIo;
+  /** Third-party code under review: its own config and ignore files are not honoured. */
+  readonly untrusted?: boolean;
 }
 
 async function runConfiguredScan(
@@ -61,6 +67,7 @@ async function runConfiguredScan(
   rules: readonly Rule[],
   config: ScannerConfig,
   staged: boolean,
+  untrusted: boolean,
 ): Promise<ScanResult> {
   if (staged) {
     const stagedFiles = listGitStagedFiles(rootDir);
@@ -115,26 +122,27 @@ async function runConfiguredScan(
     mode,
     config,
     target: displayTarget,
+    untrusted,
   });
 
   if (mode === "app") {
     return result;
   }
 
-  const walked = await walkWorkspace(rootDir, config);
+  const walked = await walkWorkspace(rootDir, config, { untrusted });
   const contextRot = analyzeContextRot(walked.files, config.contextRotThresholdTokens);
   return contextRot.serverCount > 0 ? { ...result, contextRot } : result;
 }
 
 export async function executeScanCommand(input: ExecuteScanInput): Promise<number> {
-  const { rootDir, displayTarget, defaultMode, options, io } = input;
+  const { rootDir, displayTarget, defaultMode, options, io, untrusted = false } = input;
   const mode = parseScanMode(options.mode, defaultMode);
   const failOnOverride: Severity | undefined = parseFailOn(options.failOn);
   const rules = selectRules(options.rule);
 
   let rcConfig: Partial<ScannerConfig>;
   try {
-    rcConfig = await loadRcConfig(rootDir);
+    rcConfig = untrusted ? {} : await loadRcConfig(rootDir);
   } catch (error) {
     if (error instanceof CliUsageError) throw error;
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
@@ -147,14 +155,38 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
   }
 
-  const result = await runConfiguredScan(
+  let result = await runConfiguredScan(
     rootDir,
     displayTarget,
     mode,
     rules,
     validatedConfig,
     Boolean(options.staged),
+    untrusted,
   );
+  if (untrusted && result.filesScanned === 0) {
+    throw new CliUsageError(`No readable source files found in "${displayTarget}", so nothing was checked.`);
+  }
+
+  if (options.verifyDeps && mode !== "mcp" && rules.some((r) => r.id === "VD-APP-006")) {
+    const walked = await walkWorkspace(rootDir, validatedConfig, { untrusted });
+    const staged = options.staged ? listGitStagedFiles(rootDir) : null;
+    const check = await verifyDependencies(staged ? walked.files.filter((f) => staged.has(f.path)) : walked.files);
+    if (check.unverified.length > 0) {
+      io.stderr(
+        `Warning: ${check.unverified.length} dependencies could not be verified (registry lookup failed): ${check.unverified.slice(0, 5).join(", ")}${check.unverified.length > 5 ? ", …" : ""}`,
+      );
+    }
+    const online = check.findings.filter((f) => !validatedConfig.ignoreRules.includes(f.ruleId));
+    if (online.length > 0) {
+      const findings = [...result.findings, ...online].sort(
+        (a, b) =>
+          SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.file.localeCompare(b.file) || a.line - b.line,
+      );
+      const score = calculateScore(findings, validatedConfig.failOn);
+      result = { ...result, findings, score: score.score, grade: score.grade, passed: score.passed };
+    }
+  }
 
   if (options.sarif !== undefined) {
     if (typeof options.sarif !== "string" || options.sarif.trim().length === 0) {
@@ -181,7 +213,12 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
       formatTerminalReport(result, {
         color: options.color,
         quiet: options.quiet,
+        verbose: options.verbose,
         command: defaultMode === "mcp" ? "inspect" : "scan",
+        failOn: validatedConfig.failOn,
+        checkedRules: rules
+          .filter((r) => !validatedConfig.ignoreRules.includes(r.id) && (mode === "all" || r.modes.includes(mode)))
+          .map((r) => r.id),
       }),
     );
     if (options.sarif) {
