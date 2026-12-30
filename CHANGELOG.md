@@ -4,6 +4,18 @@ All notable changes to VetDock are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Added
+
+- Animated terminal output: live progress for each check, a spinner with a real count while packages download, and a score that counts up before the verdict. It adds about a second at most, and is off for pipes, CI, `--json`, `--quiet`, `--no-color` and `TERM=dumb`. Turn it off with `--no-animation` or `VETDOCK_NO_ANIMATION=1`.
+
+### Fixed
+
+- Reports piped to a file or another program no longer contain color codes. Use `--color` to force them.
+
+### Documentation
+
+- README covers how to read a report and lists every current flag, with a new demo recorded by `docs/demo.tape`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

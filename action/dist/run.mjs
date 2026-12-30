@@ -19439,7 +19439,7 @@ async function runScan(options) {
   const errors = [];
   const seen = /* @__PURE__ */ new Set();
   const findings = [];
-  for (const rule2 of options.rules) {
+  for (const [index, rule2] of options.rules.entries()) {
     let selected;
     try {
       selected = isRuleSelected(rule2, mode, config, presentTags);
@@ -19449,6 +19449,7 @@ async function runScan(options) {
     }
     if (!selected)
       continue;
+    await options.onRule?.(rule2.id, index, options.rules.length);
     for (const finding of runRule(rule2, ctx, errors)) {
       const key = `${finding.ruleId}::${finding.file}::${finding.line}`;
       if (seen.has(key))
@@ -25323,37 +25324,6 @@ var init_json = __esm({
   }
 });
 
-// packages/cli/src/reporters/sanitize.ts
-function clean(text) {
-  return text.replace(ANSI_SEQUENCE_RE, "").replace(CONTROL_RE, " ").replace(INVISIBLE_RE, "");
-}
-function cleanResult(result) {
-  return {
-    ...result,
-    target: clean(result.target),
-    findings: result.findings.map(
-      (f) => ({
-        ...f,
-        title: clean(f.title),
-        file: clean(f.file),
-        snippet: clean(f.snippet),
-        why: clean(f.why),
-        remediation: clean(f.remediation)
-      })
-    ),
-    errors: result.errors.map((e) => ({ ruleId: clean(e.ruleId), message: clean(e.message) }))
-  };
-}
-var ANSI_SEQUENCE_RE, CONTROL_RE, INVISIBLE_RE;
-var init_sanitize = __esm({
-  "packages/cli/src/reporters/sanitize.ts"() {
-    "use strict";
-    ANSI_SEQUENCE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])/g;
-    CONTROL_RE = /[\x00-\x1f\x7f-\x9f]+/g;
-    INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
-  }
-});
-
 // node_modules/picocolors/picocolors.js
 var require_picocolors = __commonJS({
   "node_modules/picocolors/picocolors.js"(exports, module) {
@@ -25592,6 +25562,133 @@ var init_ui = __esm({
   }
 });
 
+// packages/cli/src/reporters/sanitize.ts
+function clean(text) {
+  return text.replace(ANSI_SEQUENCE_RE, "").replace(CONTROL_RE, " ").replace(INVISIBLE_RE, "");
+}
+function cleanResult(result) {
+  return {
+    ...result,
+    target: clean(result.target),
+    findings: result.findings.map(
+      (f) => ({
+        ...f,
+        title: clean(f.title),
+        file: clean(f.file),
+        snippet: clean(f.snippet),
+        why: clean(f.why),
+        remediation: clean(f.remediation)
+      })
+    ),
+    errors: result.errors.map((e) => ({ ruleId: clean(e.ruleId), message: clean(e.message) }))
+  };
+}
+var ANSI_SEQUENCE_RE, CONTROL_RE, INVISIBLE_RE;
+var init_sanitize = __esm({
+  "packages/cli/src/reporters/sanitize.ts"() {
+    "use strict";
+    ANSI_SEQUENCE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])/g;
+    CONTROL_RE = /[\x00-\x1f\x7f-\x9f]+/g;
+    INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
+  }
+});
+
+// packages/cli/src/reporters/motion.ts
+function canAnimate(env = process.env, tty = Boolean(process.stdout.isTTY && process.stderr.isTTY)) {
+  const set = (name) => env[name] !== void 0 && env[name] !== "" && env[name] !== "0" && env[name] !== "false";
+  return tty && env["TERM"] !== "dumb" && !set("CI") && !set("VETDOCK_NO_ANIMATION");
+}
+function createMotion(out) {
+  const sleep = out.sleep ?? wait;
+  const withCursorHidden = async (work) => {
+    const onSignal = (signal) => {
+      out.write(`${CLEAR_LINE}${SHOW_CURSOR}`);
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+      process.kill(process.pid, signal);
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    out.write(HIDE_CURSOR);
+    try {
+      return await work();
+    } finally {
+      out.write(SHOW_CURSOR);
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+  };
+  return {
+    during: (label, work) => withCursorHidden(async () => {
+      const c = colors(true);
+      let text = label;
+      let progress = "";
+      const started = Date.now();
+      const draw = () => {
+        const width = Math.min(outputWidth(), out.columns() - 1);
+        const elapsed = Date.now() - started;
+        const frame = FRAMES[Math.floor(elapsed / FRAME_MS) % FRAMES.length] ?? "";
+        const seconds = elapsed >= 2e3 ? `  ${Math.floor(elapsed / 1e3)}s` : "";
+        const room = width - 4 - progress.length - seconds.length;
+        if (room < 8) return;
+        out.write(`${CLEAR_LINE}  ${c.green(frame)} ${truncate(clean(text), room)}${c.green(progress)}${c.dim(seconds)}`);
+      };
+      draw();
+      const timer = setInterval(draw, FRAME_MS);
+      try {
+        return await work((next, done, total) => {
+          text = next;
+          progress = done !== void 0 && total ? `  ${scoreBar(done / total * 100)} ${done}/${total}` : "";
+          draw();
+        });
+      } finally {
+        clearInterval(timer);
+        out.write(CLEAR_LINE);
+      }
+    }),
+    reveal: (text, score) => withCursorHidden(async () => {
+      const lines = text.replace(/\n$/, "").split("\n");
+      const pause = Math.min(LINE_MS, REVEAL_BUDGET_MS / lines.length);
+      let owed = 0;
+      for (const line of lines) {
+        if (score && line === score.final && visibleLength(line) < out.columns()) {
+          for (let step = 0; step < SCORE_STEPS; step += 1) {
+            const eased = 1 - (1 - step / SCORE_STEPS) ** 3;
+            out.write(`${CLEAR_LINE}${score.frame(Math.round(score.score * eased))}`);
+            await sleep(SCORE_STEP_MS);
+          }
+          out.write(CLEAR_LINE);
+        }
+        out.write(`${line}
+`);
+        owed += pause;
+        if (owed >= 10) {
+          await sleep(owed);
+          owed = 0;
+        }
+      }
+    })
+  };
+}
+var FRAMES, FRAME_MS, SCORE_STEPS, SCORE_STEP_MS, LINE_MS, REVEAL_BUDGET_MS, CLEAR_LINE, HIDE_CURSOR, SHOW_CURSOR, wait;
+var init_motion = __esm({
+  "packages/cli/src/reporters/motion.ts"() {
+    "use strict";
+    init_ui();
+    init_sanitize();
+    FRAMES = ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"];
+    FRAME_MS = 80;
+    SCORE_STEPS = 14;
+    SCORE_STEP_MS = 30;
+    LINE_MS = 14;
+    REVEAL_BUDGET_MS = 600;
+    CLEAR_LINE = "\r\x1B[2K";
+    HIDE_CURSOR = "\x1B[?25l";
+    SHOW_CURSOR = "\x1B[?25h";
+    wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  }
+});
+
 // packages/cli/src/reporters/terminal.ts
 function gradeColor(c, grade) {
   return grade === "A" ? c.green : grade === "B" ? c.cyan : grade === "C" ? c.yellow : c.red;
@@ -25601,6 +25698,9 @@ function scorecard(c, result, command) {
   const gate = result.passed ? c.bgGreen(c.black(c.bold(` ${name}: PASSED `))) : c.bgRed(c.white(c.bold(` ${name}: BLOCKED `)));
   const g = gradeColor(c, result.grade);
   return `${gate}  ${c.bold("Grade:")} ${g(c.bold(result.grade))}   ${c.bold("Score:")} ${g(`${result.score}/100`)}`;
+}
+function scoreLine(c, result, command) {
+  return `  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`;
 }
 function countBySeverity(findings) {
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
@@ -25652,7 +25752,7 @@ function formatTerminalReport(raw, options = {}) {
     lines.push(`  ${c.bold(c.green("\u258C"))} ${c.bold("VetDock")} ${c.dim(`v${result.version}`)}  ${c.dim("\xB7")}  ${command} ${c.cyan(truncate(result.target, width - 30))}`);
     lines.push("");
   }
-  lines.push(`  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`);
+  lines.push(scoreLine(c, result, command));
   lines.push(...wrap(verdict(result, result.findings.filter(isBlocking), command), width, `  ${c.bold(result.filesScanned === 0 ? c.yellow("!") : result.passed ? c.green("\u2713") : c.red("\u2717"))} `, "    "));
   lines.push("");
   const sevParts = SEVERITIES.filter((s) => s !== "info" || counts.info > 0).map((s) => {
@@ -25813,6 +25913,7 @@ var init_audit = __esm({
     init_github();
     init_registry();
     init_json();
+    init_motion();
     init_terminal();
     init_sarif();
     init_sanitize();
@@ -25943,6 +26044,7 @@ init_audit();
 init_config();
 init_verify();
 init_registry();
+init_motion();
 init_ui();
 
 // packages/cli/src/commands/init.ts
@@ -25953,6 +26055,7 @@ import { resolve as resolve8 } from "path";
 // packages/cli/src/commands/inspect.ts
 init_config();
 init_github();
+init_motion();
 
 // packages/cli/src/commands/scan.ts
 init_dist3();
@@ -26018,7 +26121,9 @@ function formatMarkdownReport(raw) {
 
 // packages/cli/src/commands/scan.ts
 init_sarif();
+init_motion();
 init_terminal();
+init_ui();
 
 // packages/cli/src/commands/rules.ts
 init_dist4();
@@ -26027,6 +26132,7 @@ init_ui();
 
 // packages/cli/src/index.ts
 init_config();
+init_motion();
 
 // packages/cli/src/reporters/welcome.ts
 init_dist3();
@@ -26046,6 +26152,22 @@ init_pins();
 init_verify();
 init_registry();
 init_server();
+var DEFAULT_IO = {
+  stdout: (text) => {
+    process.stdout.write(text.endsWith("\n") ? text : `${text}
+`);
+  },
+  stderr: (text) => {
+    process.stderr.write(text.endsWith("\n") ? text : `${text}
+`);
+  },
+  ...canAnimate() ? {
+    motion: createMotion({
+      write: (text) => void process.stdout.write(text),
+      columns: () => process.stdout.columns || 80
+    })
+  } : {}
+};
 
 // action/src/github-comment.ts
 var STICKY_COMMENT_MARKER = "<!-- vetdock-pr-comment -->";

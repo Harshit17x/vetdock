@@ -11,7 +11,8 @@ import { CliUsageError, parseFailOn } from "../config.js";
 import { extractTarGzSafely } from "../fetchers/github.js";
 import { downloadTarball, lookupNpm, lookupPypi, type RegistryLookup } from "../fetchers/registry.js";
 import { formatJsonReport } from "../reporters/json.js";
-import { formatTerminalReport } from "../reporters/terminal.js";
+import { motionFor } from "../reporters/motion.js";
+import { formatTerminalReport, scoreAnimation } from "../reporters/terminal.js";
 import { formatSarifReport } from "../reporters/sarif.js";
 import { clean } from "../reporters/sanitize.js";
 import { colors, outputWidth, plural, truncate, visibleLength } from "../reporters/ui.js";
@@ -29,7 +30,9 @@ export interface AuditCommandOptions {
   readonly failOn?: string;
   readonly color?: boolean;
   /** Called with the number of packages about to be downloaded and scanned. */
-  readonly onProgress?: (packages: number) => void;
+  readonly animation?: boolean;
+  /** Called when package downloads start and after each one finishes. */
+  readonly onProgress?: (packages: number, done: number) => void;
 }
 
 export interface AuditServerReport {
@@ -226,8 +229,13 @@ export async function runAudit(options: AuditCommandOptions = {}): Promise<Audit
       const ref = server.disabled ? null : packageOf(server);
       if (ref) refs.set(refKey(ref), ref);
     }
-    options.onProgress?.(refs.size);
-    await mapLimit([...refs], 4, async ([key, ref]) => packages.set(key, await scanPackage(ref)));
+    let done = 0;
+    options.onProgress?.(refs.size, done);
+    await mapLimit([...refs], 4, async ([key, ref]) => {
+      packages.set(key, await scanPackage(ref));
+      done += 1;
+      options.onProgress?.(refs.size, done);
+    });
     for (const scan of packages.values()) filesScanned += scan.files;
   }
 
@@ -350,12 +358,18 @@ function inventory(outcome: AuditOutcome, options: AuditCommandOptions): string[
 }
 
 export async function runAuditCommand(options: AuditCommandOptions, io: CliIo): Promise<number> {
-  const outcome = await runAudit({
-    ...options,
-    onProgress: (n) => {
-      if (n > 0 && !options.json && !options.quiet) io.stderr(`Downloading and scanning ${plural(n, "package")} (nothing is installed or run)…`);
-    },
-  });
+  const motion = motionFor(io.motion, options);
+  const downloading = (n: number): string => `Downloading and scanning ${plural(n, "package")} (nothing is installed or run)`;
+  const outcome = await (motion
+    ? motion.during("Reading MCP configs", (update) =>
+        runAudit({ ...options, onProgress: (n, done) => n > 0 && update(downloading(n), done, n) }),
+      )
+    : runAudit({
+        ...options,
+        onProgress: (n, done) => {
+          if (n > 0 && done === 0 && !options.json && !options.quiet) io.stderr(`${downloading(n)}…`);
+        },
+      }));
   const { result } = outcome;
 
   if (options.sarif) {
@@ -374,22 +388,24 @@ export async function runAuditCommand(options: AuditCommandOptions, io: CliIo): 
     return result.passed ? 0 : 1;
   }
 
-  io.stdout(inventory(outcome, options).join("\n"));
+  const servers = inventory(outcome, options).join("\n");
+  if (motion) await motion.reveal(servers);
+  else io.stdout(servers);
   if (outcome.servers.length > 0 || result.findings.length > 0) {
-    io.stdout(
-      formatTerminalReport(result, {
-        color: options.color,
-        verbose: options.verbose,
-        command: "audit",
-        headerless: true,
-        failOn: parseFailOn(options.failOn) ?? "high",
-        nextSteps: [
-          ...(options.deep ? [] : [{ text: "Download and scan each server's code too:", cmd: "npx vetdock audit --deep" }]),
-          ...(outcome.pinned ? [] : [{ text: "Approve these servers, so later changes (rug pulls) are flagged:", cmd: "npx vetdock audit --deep --pin" }]),
-          { text: "Check a server before you add it:", cmd: "npx vetdock inspect npm:<package>" },
-        ],
-      }),
-    );
+    const report = formatTerminalReport(result, {
+      color: options.color,
+      verbose: options.verbose,
+      command: "audit",
+      headerless: true,
+      failOn: parseFailOn(options.failOn) ?? "high",
+      nextSteps: [
+        ...(options.deep ? [] : [{ text: "Download and scan each server's code too:", cmd: "npx vetdock audit --deep" }]),
+        ...(outcome.pinned ? [] : [{ text: "Approve these servers, so later changes (rug pulls) are flagged:", cmd: "npx vetdock audit --deep --pin" }]),
+        { text: "Check a server before you add it:", cmd: "npx vetdock inspect npm:<package>" },
+      ],
+    });
+    if (motion) await motion.reveal(report, scoreAnimation(result, { color: options.color, command: "audit" }));
+    else io.stdout(report);
   }
   return result.passed ? 0 : 1;
 }

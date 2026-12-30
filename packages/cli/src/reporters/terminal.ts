@@ -1,4 +1,5 @@
 import { SEVERITIES, SEVERITY_RANK, type Finding, type ScanResult, type Severity } from "@vetdock/core";
+import type { ScoreAnimation } from "./motion.js";
 import { cleanResult } from "./sanitize.js";
 import {
   colors,
@@ -45,6 +46,25 @@ function scorecard(c: Colors, result: ScanResult, command?: string): string {
     : c.bgRed(c.white(c.bold(` ${name}: BLOCKED `)));
   const g = gradeColor(c, result.grade);
   return `${gate}  ${c.bold("Grade:")} ${g(c.bold(result.grade))}   ${c.bold("Score:")} ${g(`${result.score}/100`)}`;
+}
+
+/** The scorecard with its bar, as printed in the full report. */
+function scoreLine(c: Colors, result: ScanResult, command: string): string {
+  return `  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`;
+}
+
+/** Counts the score up before the verdict appears. The columns match the final line, so nothing jumps. */
+export function scoreAnimation(result: ScanResult, options: Pick<TerminalFormatOptions, "color" | "command"> = {}): ScoreAnimation {
+  const c = colors(options.color);
+  const command = options.command ?? "scan";
+  const name = command === "audit" ? "MCP AUDIT" : "SHIP GATE";
+  const label = ` ${name}: ${"·".repeat(result.passed ? 6 : 7)} `;
+  return {
+    final: scoreLine(c, result, command),
+    score: result.score,
+    frame: (shown) =>
+      `  ${c.inverse(c.bold(label))}  ${c.bold("Grade:")} ${c.dim("·")}   ${c.bold("Score:")} ${`${shown}/100`.padEnd(`${result.score}/100`.length)}  ${c.dim(scoreBar(shown))}`,
+  };
 }
 
 function countBySeverity(findings: readonly Finding[]): Record<Severity, number> {
@@ -114,7 +134,7 @@ export function formatTerminalReport(raw: ScanResult, options: TerminalFormatOpt
     lines.push(`  ${c.bold(c.green("▌"))} ${c.bold("VetDock")} ${c.dim(`v${result.version}`)}  ${c.dim("·")}  ${command} ${c.cyan(truncate(result.target, width - 30))}`);
     lines.push("");
   }
-  lines.push(`  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`);
+  lines.push(scoreLine(c, result, command));
   lines.push(...wrap(verdict(result, result.findings.filter(isBlocking), command), width, `  ${c.bold(result.filesScanned === 0 ? c.yellow("!") : result.passed ? c.green("✓") : c.red("✗"))} `, "    "));
   lines.push("");
 

@@ -46,6 +46,8 @@ export interface RunScanOptions {
   readonly target?: string;
   /** Third-party code under review: its own ignore files are not honoured and build output is scanned. */
   readonly untrusted?: boolean;
+  /** Called before each rule runs, for progress display. Rules wait for it. */
+  readonly onRule?: (ruleId: string, index: number, total: number) => void | Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +232,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanResult> {
   const seen = new Set<string>();
   const findings: Finding[] = [];
 
-  for (const rule of options.rules) {
+  for (const [index, rule] of options.rules.entries()) {
     let selected: boolean;
     try {
       selected = isRuleSelected(rule, mode, config, presentTags);
@@ -239,6 +241,7 @@ export async function runScan(options: RunScanOptions): Promise<ScanResult> {
       continue;
     }
     if (!selected) continue;
+    await options.onRule?.(rule.id, index, options.rules.length);
 
     for (const finding of runRule(rule, ctx, errors)) {
       const key = `${finding.ruleId}::${finding.file}::${finding.line}`;

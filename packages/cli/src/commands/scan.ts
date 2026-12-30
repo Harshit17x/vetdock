@@ -6,6 +6,7 @@ import {
   runScan,
   walkWorkspace,
   type Rule,
+  type RunScanOptions,
   type ScanMode,
   type ScanResult,
   type ScannerConfig,
@@ -28,7 +29,9 @@ import { formatFixPrompt } from "../reporters/fix-prompt.js";
 import { formatJsonReport } from "../reporters/json.js";
 import { formatMarkdownReport } from "../reporters/markdown.js";
 import { formatSarifReport } from "../reporters/sarif.js";
-import { formatTerminalReport } from "../reporters/terminal.js";
+import { motionFor, type Motion } from "../reporters/motion.js";
+import { formatTerminalReport, scoreAnimation } from "../reporters/terminal.js";
+import { CHECK_NAMES } from "../reporters/ui.js";
 
 export interface ScanCommandOptions {
   readonly mode?: string;
@@ -43,11 +46,14 @@ export interface ScanCommandOptions {
   readonly failOn?: string;
   readonly rule?: string | string[];
   readonly color?: boolean;
+  readonly animation?: boolean;
 }
 
 export interface CliIo {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** Present only when a person is watching a terminal. */
+  readonly motion?: Motion;
 }
 
 export interface ExecuteScanInput {
@@ -68,6 +74,7 @@ async function runConfiguredScan(
   config: ScannerConfig,
   staged: boolean,
   untrusted: boolean,
+  onRule?: RunScanOptions["onRule"],
 ): Promise<ScanResult> {
   if (staged) {
     const stagedFiles = listGitStagedFiles(rootDir);
@@ -92,6 +99,7 @@ async function runConfiguredScan(
       mode,
       config,
       target: displayTarget,
+      ...(onRule ? { onRule } : {}),
     });
 
     const filteredFindings = fullResult.findings.filter((f) => stagedFiles.has(f.file));
@@ -123,6 +131,7 @@ async function runConfiguredScan(
     config,
     target: displayTarget,
     untrusted,
+    ...(onRule ? { onRule } : {}),
   });
 
   if (mode === "app") {
@@ -155,15 +164,18 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
   }
 
-  let result = await runConfiguredScan(
-    rootDir,
-    displayTarget,
-    mode,
-    rules,
-    validatedConfig,
-    Boolean(options.staged),
-    untrusted,
-  );
+  const motion = motionFor(io.motion, options);
+  const scan = (onRule?: RunScanOptions["onRule"]): Promise<ScanResult> =>
+    runConfiguredScan(rootDir, displayTarget, mode, rules, validatedConfig, Boolean(options.staged), untrusted, onRule);
+  let result = await (motion
+    ? motion.during("Reading files", (update) =>
+        scan(async (ruleId, index, total) => {
+          update(`Checking for ${CHECK_NAMES[ruleId] ?? ruleId}`, index, total);
+          // Rules are synchronous: yield so the terminal can redraw between them.
+          await new Promise((next) => setImmediate(next));
+        }),
+      )
+    : scan());
   if (untrusted && result.filesScanned === 0) {
     throw new CliUsageError(`No readable source files found in "${displayTarget}", so nothing was checked.`);
   }
@@ -171,7 +183,10 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
   if (options.verifyDeps && mode !== "mcp" && rules.some((r) => r.id === "VD-APP-006")) {
     const walked = await walkWorkspace(rootDir, validatedConfig, { untrusted });
     const staged = options.staged ? listGitStagedFiles(rootDir) : null;
-    const check = await verifyDependencies(staged ? walked.files.filter((f) => staged.has(f.path)) : walked.files);
+    const files = staged ? walked.files.filter((f) => staged.has(f.path)) : walked.files;
+    const check = await (motion
+      ? motion.during("Looking up dependencies on npm and PyPI", () => verifyDependencies(files))
+      : verifyDependencies(files));
     if (check.unverified.length > 0) {
       io.stderr(
         `Warning: ${check.unverified.length} dependencies could not be verified (registry lookup failed): ${check.unverified.slice(0, 5).join(", ")}${check.unverified.length > 5 ? ", …" : ""}`,
@@ -209,18 +224,19 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
   } else if (options.markdown) {
     io.stdout(formatMarkdownReport(result));
   } else if (options.sarif !== "-") {
-    io.stdout(
-      formatTerminalReport(result, {
-        color: options.color,
-        quiet: options.quiet,
-        verbose: options.verbose,
-        command: defaultMode === "mcp" ? "inspect" : "scan",
-        failOn: validatedConfig.failOn,
-        checkedRules: rules
-          .filter((r) => !validatedConfig.ignoreRules.includes(r.id) && (mode === "all" || r.modes.includes(mode)))
-          .map((r) => r.id),
-      }),
-    );
+    const command = defaultMode === "mcp" ? "inspect" : "scan";
+    const report = formatTerminalReport(result, {
+      color: options.color,
+      quiet: options.quiet,
+      verbose: options.verbose,
+      command,
+      failOn: validatedConfig.failOn,
+      checkedRules: rules
+        .filter((r) => !validatedConfig.ignoreRules.includes(r.id) && (mode === "all" || r.modes.includes(mode)))
+        .map((r) => r.id),
+    });
+    if (motion) await motion.reveal(report, scoreAnimation(result, { color: options.color, command }));
+    else io.stdout(report);
     if (options.sarif) {
       io.stderr(`SARIF 2.1.0 report written to ${options.sarif}`);
     }

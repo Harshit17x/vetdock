@@ -7,6 +7,7 @@ import { runInspectCommand } from "./commands/inspect.js";
 import { runRulesCommand, type RulesCommandOptions } from "./commands/rules.js";
 import { runScanCommand, type CliIo, type ScanCommandOptions } from "./commands/scan.js";
 import { CliUsageError } from "./config.js";
+import { canAnimate, createMotion, motionFor } from "./reporters/motion.js";
 import { formatWelcome } from "./reporters/welcome.js";
 
 export const CLI_VERSION = VERSION;
@@ -40,6 +41,14 @@ const DEFAULT_IO: CliIo = {
   stderr: (text: string) => {
     process.stderr.write(text.endsWith("\n") ? text : `${text}\n`);
   },
+  ...(canAnimate()
+    ? {
+        motion: createMotion({
+          write: (text) => void process.stdout.write(text),
+          columns: () => process.stdout.columns || 80,
+        }),
+      }
+    : {}),
 };
 
 function addScanFlags(cmd: ReturnType<ReturnType<typeof cac>["command"]>): void {
@@ -55,7 +64,8 @@ function addScanFlags(cmd: ReturnType<ReturnType<typeof cac>["command"]>): void 
     .option("--fail-on <severity>", "Failure threshold: critical, high, medium, or low")
     .option("--rule <id>", "Run only specified rule ID (repeatable or comma-separated)")
     .option("--verify-deps", "Check every dependency against npm/PyPI (catches hallucinated and brand-new packages; needs network)")
-    .option("--no-color", "Disable terminal colors");
+    .option("--no-color", "Disable terminal colors")
+    .option("--no-animation", "Print the report at once, without animation");
 }
 
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
@@ -99,13 +109,15 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     .option("-v, --verbose", "Show every location with its own explanation and fix")
     .option("--fail-on <severity>", "Failure threshold: critical, high, medium, or low")
     .option("--no-color", "Disable terminal colors")
+    .option("--no-animation", "Print the report at once, without animation")
     .action((options: AuditCommandOptions) => wrapAction(() => runAuditCommand(options, io))());
 
   cli
     .command("check <package>", "Check a package before installing it: exists? brand new? typo of a popular one?")
     .option("--json", "Output JSON")
     .option("--no-color", "Disable terminal colors")
-    .action((pkg: string, options: { json?: boolean; color?: boolean }) =>
+    .option("--no-animation", "Print the report at once, without animation")
+    .action((pkg: string, options: { json?: boolean; color?: boolean; animation?: boolean }) =>
       wrapAction(() => runCheckCommand(pkg, options, io))(),
     );
 
@@ -143,8 +155,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       return 0;
     }
 
+    // `--no-color` makes the parser default color to true. Only an explicit --color may force it into a pipe.
+    if (cli.options["color"] === true && !argv.includes("--color")) delete cli.options["color"];
+
     if (!cli.matchedCommand && argv.length <= 2) {
-      io.stdout(formatWelcome());
+      const motion = motionFor(io.motion);
+      if (motion) await motion.reveal(formatWelcome());
+      else io.stdout(formatWelcome());
       return 0;
     }
 

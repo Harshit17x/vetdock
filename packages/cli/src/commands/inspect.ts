@@ -1,5 +1,6 @@
 import { CliUsageError } from "../config.js";
 import { resolveInspectTarget } from "../fetchers/github.js";
+import { motionFor } from "../reporters/motion.js";
 import { executeScanCommand, type CliIo, type ScanCommandOptions } from "./scan.js";
 
 export async function runInspectCommand(
@@ -11,7 +12,10 @@ export async function runInspectCommand(
     throw new CliUsageError("inspect requires a local directory path, a GitHub repository URL, npm:<package> or pypi:<package>.");
   }
 
-  const resolved = await resolveInspectTarget(target);
+  const motion = motionFor(io.motion, options);
+  const resolved = await (motion
+    ? motion.during(`Fetching ${target} (nothing is installed or run)`, () => resolveInspectTarget(target))
+    : resolveInspectTarget(target));
   try {
     return await executeScanCommand({
       rootDir: resolved.rootDir,
