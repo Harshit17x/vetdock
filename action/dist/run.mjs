@@ -25402,7 +25402,10 @@ function shouldUseColor(explicit) {
   if (explicit === false) return false;
   if (process.env["NO_COLOR"] !== void 0 && process.env["NO_COLOR"] !== "") return false;
   if (explicit === true) return true;
-  return import_picocolors.default.isColorSupported;
+  const force = process.env["FORCE_COLOR"];
+  if (force !== void 0 && force !== "") return force !== "0" && force !== "false";
+  if (process.env["CI"]) return true;
+  return Boolean(process.stdout.isTTY) && process.env["TERM"] !== "dumb";
 }
 function colors(explicit) {
   return import_picocolors.default.createColors(shouldUseColor(explicit));

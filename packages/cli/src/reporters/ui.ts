@@ -7,7 +7,11 @@ export function shouldUseColor(explicit?: boolean): boolean {
   if (explicit === false) return false;
   if (process.env["NO_COLOR"] !== undefined && process.env["NO_COLOR"] !== "") return false;
   if (explicit === true) return true;
-  return pc.isColorSupported;
+  // Decided here because picocolors always says yes on Windows, even when output is piped to a file.
+  const force = process.env["FORCE_COLOR"];
+  if (force !== undefined && force !== "") return force !== "0" && force !== "false";
+  if (process.env["CI"]) return true;
+  return Boolean(process.stdout.isTTY) && process.env["TERM"] !== "dumb";
 }
 
 export function colors(explicit?: boolean): Colors {
