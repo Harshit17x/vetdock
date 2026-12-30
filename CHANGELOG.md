@@ -8,9 +8,9 @@ All notable changes to VetDock are documented here. The format follows [Keep a C
 
 ### Added
 
-- **`vetdock audit`** finds every MCP server configured on this machine: Claude Desktop, Claude Code (including per-project servers), Cursor, Windsurf, VS Code, Gemini CLI, Codex, Zed and Cline, plus project `.mcp.json` files. Each launch config is checked for plaintext keys, `http://` remotes, `curl | sh` launchers, privileged Docker, broad filesystem roots, unpinned packages and look-alike package names (`VD-MCP-006`).
+- **`vetdock audit`** finds every MCP server configured on this machine: Claude Desktop, Claude Code (including per-project servers), Cursor, Windsurf, VS Code, Gemini CLI, Codex, Zed and Cline, plus project `.mcp.json` files. Each launch config is checked for plaintext keys, `http://` remotes, `curl | sh` launchers, privileged Docker, broad filesystem roots, unpinned packages and look-alike package names (`VD-MCP-007`).
   - `--deep` downloads each server's npm / PyPI package (never runs it) and scans the code with every MCP rule. It also flags packages that do not exist or were first published less than 30 days ago.
-  - `--pin` records the approved command, version and package integrity in `~/.vetdock/mcp-pins.json`. Later runs report new servers, changed launch configs, version changes, and same-version content swaps (`VD-MCP-007`, rug-pull detection).
+  - `--pin` records the approved command, version and package integrity in `~/.vetdock/mcp-pins.json`. Later runs report new servers, changed launch configs, version changes, and same-version content swaps (`VD-MCP-008`, rug-pull detection).
 - **`vetdock check <package>`** verifies that an npm or PyPI name is real before you install it: hallucinated names, typosquats, and brand-new packages.
 - **`vetdock mcp`** runs VetDock as a stdio MCP server with `scan_project`, `inspect_mcp_server`, `audit_mcp_configs`, `check_package` and `list_rules`: `claude mcp add vetdock -- npx -y vetdock mcp`.
 - `inspect` accepts `npm:<pkg>[@version]` and `pypi:<pkg>[==version]`, and GitHub `/tree/<ref>/<subdir>` URLs, including branch names with slashes.
@@ -21,14 +21,16 @@ All notable changes to VetDock are documented here. The format follows [Keep a C
   - `VD-APP-008` Stripe webhooks without signature verification (JS and Python)
 - `VD-APP-003` now covers FastAPI and Flask routes, including router-level dependencies and `before_request` auth.
 - `VD-APP-005` now catches `eval` of request data, MongoDB `$where` strings and `require('child_process').exec` aliases. In Python it catches formatted SQL in `execute()`, `render_template_string` SSTI, unsafe `yaml.load` and `pickle.loads` of request data.
-- Real-world accuracy benchmark (`scripts/accuracy.mjs`, [docs/ACCURACY.md](docs/ACCURACY.md)): 96.7% precision on 26 public repositories.
+- Real-world accuracy benchmark (`scripts/accuracy.mjs`, [docs/ACCURACY.md](docs/ACCURACY.md)) with a tuning set and a held-out set of repositories, reported separately.
+- `VD-MCP-006` MCP path traversal: flags MCP tool handlers (JS/TS `server.tool`, `registerTool`, `setRequestHandler`; Python `@mcp.tool()`) that pass a model-supplied path to the filesystem without a containment check.
 - `scan` and `inspect` accept `-q, --quiet` to print a one-line Ship Gate scorecard in terminal output.
 
 ### Changed
 
 - **Redesigned terminal output.**
   - A clear PASSED / BLOCKED verdict comes first.
-  - Findings are grouped by severity and by rule, each with a plain-English name and explanation, up to five locations, and one fix.
+  - Findings are grouped by severity and by rule, each with a plain-English name. Problems that block the gate are shown in detail with a fix; the rest are condensed.
+  - It lists which checks found nothing, and which files were too large to scan.
   - It ends with numbered next steps. `-v, --verbose` shows every location in full.
   - Running `vetdock` with no arguments prints a short guide.
 - GitHub archive downloads fall back to `github.com/.../archive` when the API rate limit (60 requests per hour without a token) is hit.
@@ -36,6 +38,17 @@ All notable changes to VetDock are documented here. The format follows [Keep a C
   - Bidi characters in test files are now medium.
   - Feature file uploads in MCP servers are low, unless credentials are read.
   - Context-rot counts are measured per server rather than per package.
+
+### Security
+
+- **`inspect` could be switched off by the code it was inspecting.** A package could ship its own `.vetdockignore`, `.gitignore` or `.vetdockrc.json` and get a perfect score. Third-party code is now scanned without honouring any of them. This also affects 0.1.0.
+- **`inspect` skipped `dist/` and `build/`**, which is where most npm packages keep their code. Both are now scanned, and files too large to read are reported. This also affects 0.1.0.
+- `inspect` no longer reports a pass when it found nothing to scan.
+- Text from scanned files can no longer send escape sequences to your terminal or break out of the fix prompt.
+- `audit` masks credentials in command arguments and URLs, in the terminal, in JSON and in the MCP tool.
+- Pins now cover environment variable values such as `NODE_OPTIONS`. A damaged pin file is an error instead of silently turning change detection off, and pinning one config keeps the others.
+- `check` exits with code 2 when a package could not be verified, and reports npm security takedowns as dangerous.
+- Downloads are size-limited while streaming, and package archives may not redirect to another host.
 
 ## [0.1.0] - 2026-12-08
 

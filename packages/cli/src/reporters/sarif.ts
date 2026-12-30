@@ -30,8 +30,8 @@ function toSecurityScore(severity: Severity): string {
   }
 }
 
-export function formatSarifReport(result: ScanResult, rules: readonly Rule[]): string {
-  const ruleMap = new Map<string, Rule>();
+export function formatSarifReport(result: ScanResult, rules: readonly Pick<Rule, "id" | "title" | "severity" | "category">[]): string {
+  const ruleMap = new Map<string, Pick<Rule, "id" | "title" | "severity" | "category">>();
   for (const rule of rules) {
     ruleMap.set(rule.id, rule);
   }

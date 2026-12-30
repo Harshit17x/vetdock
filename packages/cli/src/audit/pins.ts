@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Finding } from "@vetdock/core";
 import { displayPath, type McpServerEntry } from "./configs.js";
+import { describeLaunch, isSecretEntry } from "./checks.js";
+import { CliUsageError } from "../config.js";
 
 /**
  * Tool pinning for MCP servers. `vetdock audit --pin` records how each server is
@@ -39,33 +41,64 @@ export function defaultPinPath(): string {
 }
 
 export function serverKey(server: McpServerEntry): string {
-  return `${server.configPath}::${server.name}`;
+  return `${server.configPath}::${server.project ? `${server.project}::` : ""}${server.name}`;
 }
 
-/** Hash of everything that decides what runs: command, args, URL, and the env/header *names* (not secret values). */
+/**
+ * Hash of everything that decides what runs: command, args, URL, and env/headers.
+ * Values of ordinary variables count (`NODE_OPTIONS=--require ./evil.js` changes what
+ * runs); for credentials only the name does, so rotating a key is not an alert.
+ */
 export function configHash(server: McpServerEntry): string {
   const material = JSON.stringify({
     command: server.command ?? null,
     args: server.args,
     url: server.url ?? null,
-    env: Object.keys(server.env).sort(),
-    headers: Object.keys(server.headers).sort(),
+    env: hashable(server.env),
+    headers: hashable(server.headers),
   });
   return `sha256-${createHash("sha256").update(material).digest("hex").slice(0, 32)}`;
 }
 
-export async function readPins(path = defaultPinPath()): Promise<PinFile | null> {
-  try {
-    const parsed = JSON.parse(await readFile(path, "utf8")) as PinFile;
-    return parsed && parsed.version === 1 && parsed.servers ? parsed : null;
-  } catch {
-    return null;
-  }
+function hashable(record: Readonly<Record<string, string>>): Array<[string, string]> {
+  return Object.entries(record)
+    .map(([k, v]): [string, string] => [k, isSecretEntry(k, v) ? "<secret>" : v])
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1));
 }
 
-export async function writePins(entries: readonly PinEntry[], path = defaultPinPath()): Promise<void> {
+/**
+ * Null only when nothing has been pinned yet. A damaged pin file is an error:
+ * treating it as "no pins" would silently switch change detection off.
+ */
+export async function readPins(path = defaultPinPath()): Promise<PinFile | null> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new CliUsageError(`Could not read the pin file ${displayPath(path)}: ${(error as Error).message}`);
+  }
+  try {
+    const parsed = JSON.parse(text) as PinFile;
+    if (parsed?.version === 1 && typeof parsed.servers === "object" && parsed.servers !== null) return parsed;
+  } catch {
+    // Reported below.
+  }
+  throw new CliUsageError(
+    `The pin file ${displayPath(path)} is damaged, so changes to your MCP servers cannot be detected. Review your servers, delete the file, then run \`vetdock audit --deep --pin\`.`,
+  );
+}
+
+/** Replaces the pins of the configs that were audited and keeps the pins of every other config. */
+export async function writePins(
+  entries: ReadonlyMap<string, PinEntry>,
+  auditedConfigs: ReadonlySet<string>,
+  previous: PinFile | null,
+  path = defaultPinPath(),
+): Promise<void> {
   const servers: Record<string, PinEntry> = {};
-  for (const e of entries) servers[`${e.configPath}::${e.name}`] = e;
+  for (const [key, e] of Object.entries(previous?.servers ?? {})) if (!auditedConfigs.has(e.configPath)) servers[key] = e;
+  for (const [key, e] of entries) servers[key] = e;
   const file: PinFile = { version: 1, updatedAt: new Date().toISOString(), servers };
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, `${JSON.stringify(file, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -73,7 +106,7 @@ export async function writePins(entries: readonly PinEntry[], path = defaultPinP
 
 function pinFinding(server: McpServerEntry, severity: Finding["severity"], title: string, snippet: string, why: string): Finding {
   return {
-    ruleId: "VD-MCP-007",
+    ruleId: "VD-MCP-008",
     title,
     severity,
     category: "mcp-supply-chain",
@@ -99,7 +132,7 @@ export function comparePins(
         server,
         "low",
         "New MCP server since your last approval",
-        [server.command, ...server.args].join(" ").slice(0, 100) || server.url || "",
+        describeLaunch(server).slice(0, 100),
         `"${server.name}" was added to ${server.client} after you last ran \`vetdock audit --pin\`. Make sure you (not a tool or extension) added it.`,
       ),
     ];
@@ -111,7 +144,7 @@ export function comparePins(
         server,
         "high",
         "MCP server launch config changed since you approved it",
-        [server.command, ...server.args].join(" ").slice(0, 100) || server.url || "",
+        describeLaunch(server).slice(0, 100),
         `How "${server.name}" is launched (command, arguments, URL, or which env vars it gets) is different from what you pinned on ${pinned.pinnedAt.slice(0, 10)}. Attackers who can write this file can swap an approved server for a malicious one.`,
       ),
     );

@@ -25,7 +25,7 @@ export function visibleLength(text: string): number {
 export function outputWidth(): number {
   const cols = process.stdout.columns;
   const raw = typeof cols === "number" && cols > 0 ? cols : Number(process.env["COLUMNS"]) || 100;
-  return Math.max(60, Math.min(raw, 110));
+  return Math.max(48, Math.min(raw, 110));
 }
 
 /**
@@ -79,27 +79,28 @@ export function severityColor(c: Colors, severity: Severity): (s: string) => str
   }
 }
 
-export function severityBadge(c: Colors, severity: Severity): string {
-  const label = ` ${severity.toUpperCase()} `;
-  switch (severity) {
-    case "critical":
-      return c.bgRed(c.white(c.bold(label)));
-    case "high":
-      return c.bgYellow(c.black(c.bold(label)));
-    case "medium":
-      return c.bgCyan(c.black(label));
-    default:
-      return c.inverse(label);
-  }
+/** Ten-cell bar for a 0–100 score. */
+export function scoreBar(score: number): string {
+  const filled = Math.max(0, Math.min(10, Math.round(score / 10)));
+  return "█".repeat(filled) + "░".repeat(10 - filled);
 }
 
-/** What each severity band means for the person deciding whether to ship. */
-export const SEVERITY_MEANING: Readonly<Record<Severity, string>> = {
-  critical: "fix before you ship: exploitable today",
-  high: "fix before you ship: serious risk",
-  medium: "review: risky depending on your setup",
-  low: "worth cleaning up",
-  info: "for your information",
+/** Short name of what each rule looks for, for the "checked, nothing found" line. */
+export const CHECK_NAMES: Readonly<Record<string, string>> = {
+  "VD-APP-001": "leaked keys",
+  "VD-APP-002": "open Supabase tables",
+  "VD-APP-003": "routes without login",
+  "VD-APP-004": "unsafe CORS",
+  "VD-APP-005": "injection",
+  "VD-APP-006": "typo packages",
+  "VD-APP-007": "open Firebase rules",
+  "VD-APP-008": "fake payment webhooks",
+  "VD-MCP-001": "hidden AI instructions",
+  "VD-MCP-002": "poisoned tool descriptions",
+  "VD-MCP-003": "credential theft",
+  "VD-MCP-004": "hidden data uploads",
+  "VD-MCP-005": "context bloat",
+  "VD-MCP-006": "file access outside the folder",
 };
 
 export interface RuleLabel {
@@ -164,10 +165,14 @@ export const RULE_LABELS: Readonly<Record<string, RuleLabel>> = {
     plain: "Every tool schema is re-sent to the model on each turn, which costs tokens and makes answers worse.",
   },
   "VD-MCP-006": {
+    name: "MCP tool can open files outside its folder",
+    plain: "The AI model picks the file path and nothing checks it, so one bad prompt can read or overwrite any file.",
+  },
+  "VD-MCP-007": {
     name: "Risky MCP server config",
     plain: "How this server is launched gives it more access, or less version control, than it should have.",
   },
-  "VD-MCP-007": {
+  "VD-MCP-008": {
     name: "MCP server changed since you approved it",
     plain: "The server's tools or launch command changed after you pinned it. This is how a \"rug pull\" happens.",
   },

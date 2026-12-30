@@ -2,11 +2,14 @@ import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { resolveConfig, runScan, SEVERITIES, VERSION, walkWorkspace, type ScanMode, type ScanResult } from "@vetdock/core";
 import { analyzeContextRot, BUILTIN_RULES } from "@vetdock/rules";
+import { describeLaunch } from "../audit/checks.js";
+import { AUDIT_RULES } from "../audit/rules.js";
 import { runAudit } from "../commands/audit.js";
 import { loadRcConfig, parseScanMode } from "../config.js";
 import { checkPackage } from "../deps/verify.js";
 import { resolveInspectTarget } from "../fetchers/github.js";
 import { formatFixPrompt } from "../reporters/fix-prompt.js";
+import { clean } from "../reporters/sanitize.js";
 import { RULE_LABELS } from "../reporters/ui.js";
 
 /**
@@ -130,11 +133,12 @@ function resultText(result: ScanResult): string {
   return result.findings.length === 0 ? head : `${head}\n\n${formatFixPrompt(result)}`;
 }
 
-async function scanDirectory(rootDir: string, target: string, mode: ScanMode): Promise<ScanResult> {
-  const config = resolveConfig(await loadRcConfig(rootDir));
-  const result = await runScan({ rootDir, rules: BUILTIN_RULES, mode, config, target });
+async function scanDirectory(rootDir: string, target: string, mode: ScanMode, untrusted = false): Promise<ScanResult> {
+  const config = resolveConfig(untrusted ? {} : await loadRcConfig(rootDir));
+  const result = await runScan({ rootDir, rules: BUILTIN_RULES, mode, config, target, untrusted });
+  if (result.filesScanned === 0) throw new Error(`No readable source files found in "${target}", so nothing was checked.`);
   if (mode === "app") return result;
-  const walked = await walkWorkspace(rootDir, config);
+  const walked = await walkWorkspace(rootDir, config, { untrusted });
   const rot = analyzeContextRot(walked.files, config.contextRotThresholdTokens);
   return rot.serverCount > 0 ? { ...result, contextRot: rot } : result;
 }
@@ -152,7 +156,7 @@ export async function callTool(name: string, args: Record<string, unknown>, cwd 
       if (!target) throw new Error("target is required");
       const resolved = await resolveInspectTarget(/^(?:https?:|npm:|pypi:|pip:)/i.test(target) ? target : resolve(cwd, target));
       try {
-        const result = await scanDirectory(resolved.rootDir, resolved.displayTarget, "mcp");
+        const result = await scanDirectory(resolved.rootDir, resolved.displayTarget, "mcp", true);
         const rot = result.contextRot
           ? `\nContext load: ${result.contextRot.status.toUpperCase()} (${result.contextRot.totalTools} tools, ~${result.contextRot.estimatedSchemaTokens} tokens/turn).`
           : "";
@@ -164,10 +168,10 @@ export async function callTool(name: string, args: Record<string, unknown>, cwd 
     case "audit_mcp_configs": {
       const outcome = await runAudit({ deep: args["deep"] === true });
       const servers = outcome.servers.map((r) => ({
-        name: r.server.name,
+        name: clean(r.server.name),
         client: r.server.client,
         status: r.status,
-        launch: r.server.url ?? [r.server.command, ...r.server.args].join(" "),
+        launch: clean(describeLaunch(r.server)),
         ...(r.pkg ? { package: `${r.pkg.name}@${r.pkg.version}` } : {}),
       }));
       const lines = [
@@ -192,7 +196,7 @@ export async function callTool(name: string, args: Record<string, unknown>, cwd 
       };
     }
     case "list_rules": {
-      const rules = BUILTIN_RULES.map((r) => ({
+      const rules = [...BUILTIN_RULES, ...AUDIT_RULES].map((r) => ({
         id: r.id,
         severity: r.severity,
         name: RULE_LABELS[r.id]?.name ?? r.title,
@@ -208,7 +212,11 @@ export async function callTool(name: string, args: Record<string, unknown>, cwd 
   }
 }
 
-export async function handleMessage(msg: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+export async function handleMessage(input: unknown): Promise<Record<string, unknown> | null> {
+  if (typeof input !== "object" || input === null || Array.isArray(input) || typeof (input as JsonRpcRequest).method !== "string") {
+    return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+  }
+  const msg = input as JsonRpcRequest;
   const isNotification = msg.id === undefined || msg.id === null;
   const reply = (result: unknown): Record<string, unknown> => ({ jsonrpc: "2.0", id: msg.id ?? null, result });
   const fail = (code: number, message: string): Record<string, unknown> => ({ jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
@@ -229,6 +237,7 @@ export async function handleMessage(msg: JsonRpcRequest): Promise<Record<string,
     case "tools/list":
       return reply({ tools: TOOLS });
     case "tools/call": {
+      if (isNotification) return null;
       const name = typeof msg.params?.["name"] === "string" ? msg.params["name"] : "";
       const args = (msg.params?.["arguments"] as Record<string, unknown> | undefined) ?? {};
       if (!TOOLS.some((t) => t.name === name)) return fail(-32602, `Unknown tool: ${name}`);
@@ -255,9 +264,9 @@ export async function startMcpServer(): Promise<number> {
   for await (const line of rl) {
     const text = line.trim();
     if (!text) continue;
-    let msg: JsonRpcRequest;
+    let msg: unknown;
     try {
-      msg = JSON.parse(text) as JsonRpcRequest;
+      msg = JSON.parse(text);
     } catch {
       write({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
       continue;
@@ -267,7 +276,7 @@ export async function startMcpServer(): Promise<number> {
         if (response) write(response);
       })
       .catch((error: unknown) => {
-        write({ jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
+        write({ jsonrpc: "2.0", id: (msg as JsonRpcRequest | null)?.id ?? null, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } });
       });
     pending.add(task);
     void task.finally(() => pending.delete(task));

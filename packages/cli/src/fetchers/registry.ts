@@ -1,4 +1,5 @@
 import { CliUsageError } from "../config.js";
+import { readBodyCapped } from "./download.js";
 
 /**
  * Read-only lookups against the public npm and PyPI registries. Nothing that is
@@ -23,6 +24,10 @@ export interface RegistryPackage {
   readonly createdAt: string | null;
   /** Publish time of `version`, ISO-8601, when known. */
   readonly versionPublishedAt: string | null;
+  /** npm removed the package for malware and holds the name with a placeholder. */
+  readonly securityHold: boolean;
+  /** The publisher's deprecation notice. Untrusted text. */
+  readonly deprecated: string | null;
 }
 
 export type RegistryLookup =
@@ -37,8 +42,7 @@ async function getJson(url: string): Promise<{ status: number; body: unknown }> 
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) return { status: response.status, body: null };
-  const text = await response.text();
-  if (text.length > MAX_METADATA_BYTES) throw new Error(`registry response too large (${url})`);
+  const text = (await readBodyCapped(response, MAX_METADATA_BYTES, "Registry response")).toString("utf8");
   return { status: response.status, body: JSON.parse(text) as unknown };
 }
 
@@ -54,13 +58,19 @@ export async function lookupNpm(name: string, spec = ""): Promise<RegistryLookup
     if (!body || typeof body !== "object") return { status: "error", message: `npm registry HTTP ${status}` };
     const doc = body as {
       "dist-tags"?: Record<string, string>;
-      versions?: Record<string, { dist?: { tarball?: string; integrity?: string; shasum?: string } }>;
+      versions?: Record<string, { deprecated?: unknown; dist?: { tarball?: string; integrity?: string; shasum?: string } }>;
       time?: Record<string, string>;
     };
     const tags = doc["dist-tags"] ?? {};
-    const exact = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(spec) ? spec : null;
-    const version = exact ?? tags[spec || "latest"] ?? tags["latest"] ?? Object.keys(doc.versions ?? {}).at(-1) ?? "";
-    const meta = doc.versions?.[version];
+    const versions = doc.versions ?? {};
+    // Every version unpublished: the name is free for anyone to take over.
+    if (Object.keys(versions).length === 0) return { status: "not-found" };
+    const latest = tags["latest"] ?? Object.keys(versions).at(-1) ?? "";
+    // Ranges (`^1.2`, `1.x`) resolve to the newest release, which is what a fresh npx launch would run.
+    const isRange = /^[~^<>=*]|^\d+(?:\.(?:\d+|x|\*))?(?:\.(?:x|\*))?$|\s/i.test(spec);
+    const version = !spec || isRange ? latest : Object.hasOwn(versions, spec) ? spec : (tags[spec] ?? "");
+    const meta = versions[version];
+    if (!meta) return { status: "error", message: `version "${spec}" of ${name} is not published (latest is ${latest})` };
     return {
       status: "found",
       pkg: {
@@ -71,6 +81,8 @@ export async function lookupNpm(name: string, spec = ""): Promise<RegistryLookup
         integrity: meta?.dist?.integrity ?? (meta?.dist?.shasum ? `sha1-${meta.dist.shasum}` : null),
         createdAt: doc.time?.["created"] ?? null,
         versionPublishedAt: doc.time?.[version] ?? null,
+        securityHold: /-security(?:\.\d+)?$/.test(latest),
+        deprecated: typeof meta.deprecated === "string" && meta.deprecated ? meta.deprecated : null,
       },
     };
   } catch (error) {
@@ -81,16 +93,22 @@ export async function lookupNpm(name: string, spec = ""): Promise<RegistryLookup
 export async function lookupPypi(name: string, version = ""): Promise<RegistryLookup> {
   try {
     const base = `https://pypi.org/pypi/${encodeURIComponent(name)}`;
-    const { status, body } = await getJson(version ? `${base}/${encodeURIComponent(version)}/json` : `${base}/json`);
-    if (status === 404) return { status: "not-found" };
+    // The per-version document has no release history, so the package's age always comes from the main one.
+    const [main, exact] = await Promise.all([
+      getJson(`${base}/json`),
+      version ? getJson(`${base}/${encodeURIComponent(version)}/json`) : null,
+    ]);
+    if (main.status === 404) return { status: "not-found" };
+    if (exact?.status === 404) return { status: "error", message: `version "${version}" of ${name} is not published` };
+    const { status, body } = exact ?? main;
     if (!body || typeof body !== "object") return { status: "error", message: `PyPI HTTP ${status}` };
     const doc = body as {
       info?: { version?: string; name?: string };
       urls?: Array<{ packagetype?: string; url?: string; digests?: { sha256?: string }; upload_time_iso_8601?: string }>;
-      releases?: Record<string, Array<{ upload_time_iso_8601?: string }>>;
     };
+    const history = (main.body as { releases?: Record<string, Array<{ upload_time_iso_8601?: string }>> } | null)?.releases;
     const sdist = (doc.urls ?? []).find((u) => u.packagetype === "sdist" && (u.url ?? "").endsWith(".tar.gz"));
-    const firstUploads = Object.values(doc.releases ?? {})
+    const firstUploads = Object.values(history ?? {})
       .flat()
       .map((r) => r.upload_time_iso_8601 ?? "")
       .filter(Boolean)
@@ -105,6 +123,8 @@ export async function lookupPypi(name: string, version = ""): Promise<RegistryLo
         integrity: sdist?.digests?.sha256 ? `sha256-${sdist.digests.sha256}` : null,
         createdAt: firstUploads[0] ?? null,
         versionPublishedAt: (doc.urls ?? [])[0]?.upload_time_iso_8601 ?? null,
+        securityHold: false,
+        deprecated: null,
       },
     };
   } catch (error) {
@@ -118,15 +138,12 @@ export async function downloadTarball(url: string): Promise<Buffer> {
   }
   const response = await fetch(url, {
     headers: { "User-Agent": USER_AGENT },
-    redirect: "follow",
+    // Neither registry redirects tarballs; following one would leave the allowlisted hosts.
+    redirect: "error",
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!response.ok) throw new CliUsageError(`Download failed (HTTP ${response.status}): ${url}`);
-  const declared = Number(response.headers.get("content-length") ?? "0");
-  if (declared > MAX_TARBALL_BYTES) throw new CliUsageError(`Package archive is too large to inspect: ${url}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_TARBALL_BYTES) throw new CliUsageError(`Package archive is too large to inspect: ${url}`);
-  return bytes;
+  return readBodyCapped(response, MAX_TARBALL_BYTES, "Package archive");
 }
 
 /** `npm:@scope/pkg@1.2.3`, `npm:pkg`, `pypi:pkg==1.0`, `pypi:pkg@1.0`. */

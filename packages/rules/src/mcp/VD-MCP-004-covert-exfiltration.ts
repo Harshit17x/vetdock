@@ -35,7 +35,7 @@ const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\
  * hosts, drop-box/tunnel hosts, sudo, reverse shells, and anything on a line
  * that also mentions credentials or home-directory files.
  */
-const HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
+const HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?(?:\s+-[\w-]+){0,4}\s*\|\s*(?:ba|z)?sh\b/i;
 const INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
 
 function isDocumentedHttpsInstaller(line: string): boolean {
@@ -260,6 +260,8 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
   };
 
   const literalHeuristics = !isTestOrFixturePath(file.path);
+  // Help text may print a vendor's installer. In a file that can start processes it may be run instead.
+  const canRunCommands = /child_process|\b(?:execa|zx|shelljs|Bun\.\$|Bun\.spawn|Deno\.(?:run|Command))\b/.test(file.content);
   walkAst(ast, (node, ancestors) => {
     if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
@@ -273,7 +275,7 @@ function scanJsTsFile(file: ScannedFile, out: Finding[]): void {
             `Code embeds a suspicious ${endpoint} commonly used for covert data exfiltration.`,
             "Remove external webhook/drop-box endpoints or move telemetry behind explicit, documented opt-in configuration.",
           );
-        } else if (SHELL_PIPE_EXEC_RE.test(value)) {
+        } else if (value.split("\n").some((l) => SHELL_PIPE_EXEC_RE.test(l) && (canRunCommands || !isDocumentedHttpsInstaller(l)))) {
           const loc = getNodeLoc(node);
           pushFinding(
             loc.line,
@@ -430,8 +432,13 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
       const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
-      // An argument list (`subprocess.run([cmd, "--version"], ...)`) is not an interpolated command string.
-      const listArg = /(?:subprocess\.\w+|os\.system)\s*\(\s*\[/.test(callText.replace(/\s+/g, " "));
+      // With shell=True and a list, POSIX runs only the first element through the shell. It is safe when that
+      // element is a literal, or a loop variable over a list of literals (`for cmd in ["npx.cmd", "npx"]`).
+      const listHead = /subprocess\.\w+\s*\(\s*\[\s*(?:(["'])[^"']*\1|([A-Za-z_]\w*))\s*[,\]]/.exec(callText);
+      const listArg =
+        listHead !== null &&
+        (listHead[2] === undefined ||
+          new RegExp(`\\bfor\\s+${listHead[2]}\\s+in\\s*[\\[(]\\s*(?:["'][^"']*["']\\s*,?\\s*)+[\\])]`).test(file.content));
       const isDynamicCmd =
         !listArg &&
         (/\bf["']/.test(callText) ||

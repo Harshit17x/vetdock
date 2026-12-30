@@ -333,6 +333,7 @@ function dirOf(path: string): string {
  */
 const EXAMPLE_DIR_RE = /(?:^|\/)(?:examples?|samples?|snippets|demos?|docs(?:_src)?|conformance|benchmarks?|playground)\//i;
 
+const BUILD_DIR_RE = /(?:^|\/)(?:dist|build)\//;
 const OWN_SERVER_RE = /\b(?:FastMCP|MCPServer|McpServer|Server)\s*\(\s*(?:["'`]|\{\s*name\s*:)/;
 
 function serverKeyOf(file: ScannedFile, roots: ReadonlySet<string>): string {
@@ -387,11 +388,18 @@ export function estimateMcpServers(files: readonly ScannedFile[]): McpServerCont
     else byPackage.set(key, [estimate]);
   }
 
+  // A package that ships both `src/` and `dist/` holds one server twice: measure the source copy.
+  for (const [key, group] of byPackage) {
+    const source = group.filter((e) => !BUILD_DIR_RE.test(e.file));
+    if (source.some((e) => e.toolCount > 0)) byPackage.set(key, source);
+  }
+
   // Sibling files of a confirmed server package may register tools on a server passed in.
   for (const file of candidates) {
     if (!file.tags.has("js-ts")) continue;
     const group = byPackage.get(serverKeyOf(file, roots));
     if (!group || group.some((e) => e.file === file.path)) continue;
+    if (BUILD_DIR_RE.test(file.path) && group.some((e) => !BUILD_DIR_RE.test(e.file))) continue;
     const sibling = estimateJsMcpFile(file, false);
     if (sibling.isMcpServer && sibling.toolCount > 0) group.push(sibling);
   }

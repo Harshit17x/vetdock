@@ -11,7 +11,7 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square)](https://nodejs.org)
 [![Telemetry: Zero](https://img.shields.io/badge/telemetry-zero-10B981?style=flat-square)](#privacy--zero-execution-guarantee)
 
-[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [13 Built-In Rules](#13-built-in-rules) · [Accuracy](#accuracy) · [Use it from your AI agent](#use-it-from-your-ai-agent-mcp-server) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
+[Quick Start](#quick-start) · [Demo](#demo) · [Why VetDock](#why-vetdock) · [16 Built-In Rules](#16-built-in-rules) · [Accuracy](#accuracy) · [Use it from your AI agent](#use-it-from-your-ai-agent-mcp-server) · [GitHub Action](#github-action) · [Sponsors](#sponsors)
 
 <a id="demo"></a>
 
@@ -70,14 +70,14 @@ Output is grouped by severity with a plain-English line for every problem. Add `
 flowchart LR
   A["Local dir<br/>or GitHub URL"] --> B["Walker<br/>git ls-files + ignore"]
   B --> C["Classifier<br/>app / MCP / skill tags"]
-  C --> D["Lazy AST<br/>+ 13 deterministic rules"]
+  C --> D["Lazy AST<br/>+ 16 deterministic rules"]
   D --> E["Redactor<br/>+ Context-Rot meter"]
   E --> F["Scorecard · --fix-prompt<br/>SARIF · PR comment"]
 ```
 
 Nothing in the target is ever executed: no installs, no scripts, no `eval`. A GitHub URL is downloaded as an archive and read as plain text.
 
-## 13 Built-In Rules
+## 16 Built-In Rules
 
 | ID | Severity | What it catches |
 | --- | --- | --- |
@@ -96,24 +96,30 @@ Nothing in the target is ever executed: no installs, no scripts, no `eval`. A Gi
 | `VD-MCP-003` | 🔴 critical | MCP servers that read SSH keys, cloud credentials, browser cookie stores, or dump the whole environment |
 | `VD-MCP-004` | 🟠 high | Covert exfiltration: local file reads sent in outbound POSTs, `curl … \| sh` chains |
 | `VD-MCP-005` | 🟡 medium | Context Rot: MCP tool schemas that burn too many tokens on every turn |
-| `VD-MCP-006` | 🟠 high | Risky MCP launch configs (from `audit`): plaintext keys, `http://` remotes, `curl \| sh` launchers, privileged Docker, unpinned or look-alike packages |
-| `VD-MCP-007` | 🟠 high | MCP rug pull (from `audit --pin`): a server's command, version or package contents changed since you approved it |
+| `VD-MCP-006` | 🟠 high | Path traversal: MCP tools that pass a model-supplied path to the filesystem without a containment check |
+| `VD-MCP-007` | 🟠 high | Risky MCP launch configs (from `audit`): plaintext keys, `http://` remotes, `curl \| sh` launchers, privileged Docker, unpinned or look-alike packages |
+| `VD-MCP-008` | 🟠 high | MCP rug pull (from `audit --pin`): a server's command, version or package contents changed since you approved it |
 
 Every rule is deterministic (AST, regex, entropy, and SQL parsing). Each one is tested against realistic look-alikes and dogfooded on public repos to keep false positives low. Run `npx vetdock rules` to list them.
 
 ## Accuracy
 
-A security scanner that cries wolf gets uninstalled, so VetDock is measured on real code, not only its own fixtures. `scripts/accuracy.mjs` downloads 26 public repositories (AI app starters, FastAPI / Flask apps, the most-installed MCP servers and SDKs, and 4 deliberately vulnerable training apps), scans each one, and compares every finding with a hand-written verdict.
+A security scanner that cries wolf gets uninstalled, so VetDock is measured on real code, not only its own fixtures. `scripts/accuracy.mjs` downloads public repositories (AI app starters, FastAPI / Flask apps, MCP servers and SDKs, and deliberately vulnerable training apps), scans each one, and compares every finding with a reviewed verdict.
 
-| | Findings | Correct | False alarms | Precision |
+There are two sets. The rules were tuned on the first, so its score flatters. The second was picked before it was ever scanned, so it is closer to what you should expect on your own code.
+
+| Repositories | Findings | Correct | False alarms | Precision |
 | --- | ---: | ---: | ---: | ---: |
-| v0.1 rules, first run | 39 | 12 | 27 | 31% |
-| **v0.2** | **30** | **29** | **1** | **96.7%** |
+| Tuning set (26) | 34 | 31 | 3 | 91% |
+| Held-out set (23), first run | 115 | 28 | 87 | 24% |
+| **Held-out set (23), after fixing what it exposed** | **46** | **28** | **18** | **61%** |
 
-15 of the 22 real-world projects come back with zero findings. On the 4 vulnerable apps (OWASP NodeGoat, DVNA, Vulnerable-Flask-App, vulpy), VetDock flags `eval` of request bodies, `$where` injection, SQL built from strings, Jinja SSTI and unsafe YAML loading. Those apps contain more bugs than these rules cover (for example SSRF and open redirects), so this measures precision, not full recall. Every false positive found here became a regression test. Details, per-rule numbers and the remaining miss are in [docs/ACCURACY.md](docs/ACCURACY.md).
+11 of the 18 remaining false alarms come from one large repository, `getsentry/sentry-mcp`. Of the 20 real-world projects in the held-out set, 12 come back with zero findings and 2 are blocked only by false alarms. Expect to review what VetDock flags, and [tell us](https://github.com/Harshit17x/vetdock/issues) when it is wrong: each fix becomes a regression test.
+
+This measures whether findings are right, not whether every bug is found. The vulnerable apps contain classes VetDock does not cover, such as SSRF and open redirects. Method, per-rule numbers and limits are in [docs/ACCURACY.md](docs/ACCURACY.md).
 
 ```bash
-npm run build && node scripts/accuracy.mjs
+npm run build && node scripts/accuracy.mjs --held-out
 ```
 
 ## Use it from your AI agent (MCP server)
@@ -138,7 +144,7 @@ Tools: `scan_project`, `inspect_mcp_server`, `audit_mcp_configs`, `check_package
 ````markdown
 # VetDock Fix Checklist
 
-Target: `examples/vulnerable-vibe-app` | Mode: `all` | Grade: **F** (0/100) | Findings: **25**
+Target: `examples/vulnerable-vibe-app` | Mode: `all` | Grade: **F** (0/100) | Findings: **30**
 
 Work through the checklist below file by file. Fix every item carefully without disabling rules or bypassing authentication/validation.
 
@@ -168,7 +174,10 @@ Work through the checklist below file by file. Fix every item carefully without 
 
 ```text
 vetdock scan [dir]            Full app + MCP scan (default: .)
-vetdock inspect <dir|url>     MCP-focused scan of a local dir or GitHub repo
+vetdock inspect <target>      Vet an MCP server: folder, GitHub URL, npm:<pkg>, pypi:<pkg>
+vetdock audit                 Check the MCP servers set up on this machine
+vetdock check <package>       Is this npm / PyPI package real and safe to add?
+vetdock mcp                   Run VetDock as an MCP server for your AI agent
 vetdock rules                 List built-in rules
 vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
 
@@ -188,7 +197,7 @@ vetdock init [dir]            Create .vetdockrc.json and .vetdockignore
 | --- | --- |
 | `0` | Ship gate passed |
 | `1` | Ship gate blocked (a finding at or above `--fail-on`) |
-| `2` | Usage error (bad flag, unreadable target) |
+| `2` | Nothing was decided: usage error, unreadable or empty target, or a package that could not be looked up |
 
 </details>
 

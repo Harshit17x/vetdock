@@ -19182,14 +19182,19 @@ async function mapWithConcurrency(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 }
-async function loadFile(rootDir, posixPath) {
+async function loadFile(rootDir, posixPath, maxBytes, oversized) {
   const absolute = join(rootDir, posixPath);
   try {
     const info = await lstat(absolute);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES)
+    if (!info.isFile())
       return null;
+    if (info.size > maxBytes) {
+      if (CODE_FILE_RE.test(posixPath))
+        oversized.push(posixPath);
+      return null;
+    }
     const buffer = await readFile(absolute);
-    if (buffer.length > MAX_FILE_BYTES)
+    if (buffer.length > maxBytes)
       return null;
     if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0))
       return null;
@@ -19205,28 +19210,31 @@ async function loadFile(rootDir, posixPath) {
     return null;
   }
 }
-async function walkWorkspace(rootDir, config) {
+async function walkWorkspace(rootDir, config, options = {}) {
+  const untrusted = options.untrusted === true;
   const root = resolve3(rootDir);
   const rootInfo = await stat2(root);
   if (!rootInfo.isDirectory())
     throw new Error(`Scan root is not a directory: ${root}`);
   const gitTrackedFiles = listGitTrackedFiles(root);
-  const vetdockIgnore = (0, import_ignore.default)().add(await readOptionalText(join(root, ".vetdockignore"))).add([...config.ignorePaths]);
-  const gitIgnore = (0, import_ignore.default)().add(await readOptionalText(join(root, ".gitignore")));
+  const vetdockIgnore = (0, import_ignore.default)().add(untrusted ? "" : await readOptionalText(join(root, ".vetdockignore"))).add([...config.ignorePaths]);
+  const gitIgnore = (0, import_ignore.default)().add(untrusted ? "" : await readOptionalText(join(root, ".gitignore")));
   const discovered = await glob("**/*", {
     cwd: root,
     dot: true,
     onlyFiles: true,
     followSymbolicLinks: false,
-    ignore: [...ALWAYS_IGNORED],
+    ignore: [...untrusted ? UNTRUSTED_IGNORED : ALWAYS_IGNORED],
     expandDirectories: false
   });
   const candidates = [...new Set(discovered.map(toPosix2))].filter((p) => p.length > 0 && !p.startsWith("../") && !p.startsWith("/")).filter((p) => !safeIgnores(vetdockIgnore, p)).filter((p) => gitTrackedFiles.has(p) || isEnvPath(p) || !safeIgnores(gitIgnore, p)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) => loadFile(root, p));
+  const oversizedFiles = [];
+  const maxBytes = untrusted ? MAX_UNTRUSTED_FILE_BYTES : MAX_FILE_BYTES;
+  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) => loadFile(root, p, maxBytes, oversizedFiles));
   const files = loaded.filter((file) => file !== null);
-  return { files, gitTrackedFiles };
+  return { files, gitTrackedFiles, oversizedFiles: oversizedFiles.sort() };
 }
-var import_ignore, MAX_FILE_BYTES, BINARY_SNIFF_BYTES, READ_CONCURRENCY, GIT_TIMEOUT_MS, GIT_MAX_BUFFER, ALWAYS_IGNORED;
+var import_ignore, MAX_FILE_BYTES, MAX_UNTRUSTED_FILE_BYTES, BINARY_SNIFF_BYTES, READ_CONCURRENCY, GIT_TIMEOUT_MS, GIT_MAX_BUFFER, ALWAYS_IGNORED, UNTRUSTED_IGNORED, CODE_FILE_RE;
 var init_walker = __esm({
   "packages/core/dist/walker.js"() {
     "use strict";
@@ -19235,6 +19243,7 @@ var init_walker = __esm({
     init_classifier();
     init_js_ast();
     MAX_FILE_BYTES = 1048576;
+    MAX_UNTRUSTED_FILE_BYTES = 5 * 1048576;
     BINARY_SNIFF_BYTES = 8192;
     READ_CONCURRENCY = 32;
     GIT_TIMEOUT_MS = 15e3;
@@ -19250,6 +19259,8 @@ var init_walker = __esm({
       "**/pnpm-lock.yaml",
       "**/yarn.lock"
     ]);
+    UNTRUSTED_IGNORED = Object.freeze(ALWAYS_IGNORED.filter((p) => p !== "**/dist/**" && p !== "**/build/**"));
+    CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
   }
 });
 
@@ -19412,7 +19423,9 @@ async function runScan(options) {
     throw new TypeError(`mode must be one of ${SCAN_MODES.join(", ")}; got ${String(mode)}`);
   }
   const config = resolveConfig(options.config);
-  const { files, gitTrackedFiles } = await walkWorkspace(options.rootDir, config);
+  const { files, gitTrackedFiles, oversizedFiles } = await walkWorkspace(options.rootDir, config, {
+    untrusted: options.untrusted === true
+  });
   const presentTags = /* @__PURE__ */ new Set();
   for (const file of files)
     for (const tag of file.tags)
@@ -19456,7 +19469,8 @@ async function runScan(options) {
     grade,
     passed,
     findings,
-    errors
+    errors,
+    ...oversizedFiles.length > 0 ? { oversizedFiles } : {}
   };
 }
 var isSeverity, isCategory, isStringArray, asString;
@@ -19757,7 +19771,9 @@ function isPlaceholder(value) {
     return true;
   if (REPEATED_CHAR_RE.test(trimmed))
     return true;
-  return hasSequentialRun(trimmed, 6);
+  if (/^[a-z]{2}_live_[a-z]+(?:_[a-z]+)+$/.test(trimmed))
+    return true;
+  return hasSequentialRun(trimmed, 6) || hasSequentialRun(trimmed.replace(/[^A-Za-z]/g, ""), 9);
 }
 function hasSequentialRun(value, minRun) {
   const lower = value.toLowerCase();
@@ -19833,6 +19849,12 @@ function isHighEntropySecret(value) {
   if (trimmed.length < MIN_ENTROPY_LEN)
     return false;
   if (/\s/.test(trimmed))
+    return false;
+  if (new RegExp("(?![A-Za-z])\\p{L}", "u").test(trimmed))
+    return false;
+  if (/^0x[0-9a-f]{40}$/i.test(trimmed))
+    return false;
+  if (/[A-Za-z_]\([^)]*[.,`][^)]*\)/.test(trimmed))
     return false;
   if (isPlaceholder(trimmed))
     return false;
@@ -20151,7 +20173,7 @@ var init_VD_APP_001_exposed_secrets = __esm({
     PLACEHOLDER_VALUE_RE = /(?:changeme|change[_-]me|your[_-]|example|placeholder|replace[_-]?(?:me|with)|insert[_-]|[_-]here\b|todo|xxxx+|00000000|synthetic|fixture|dummy|fake|redacted|not[_-]?(?:a[_-]?)?real|do[_-]?not[_-]?use|\.\.\.|<[^<>]*>)/i;
     INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
     PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_|phc_)/;
-    ANALYTICS_KEY_NAME_RE = /(?:AMPLITUDE|POSTHOG|SEGMENT|MIXPANEL|HEAP|PLAUSIBLE|FATHOM|GA|GTM|HOTJAR|LOGROCKET|DATADOG_?RUM|RUDDERSTACK)_?(?:API_?KEY|WRITE_?KEY|TOKEN|PROJECT_?KEY|CLIENT_?TOKEN|ID)$/i;
+    ANALYTICS_KEY_NAME_RE = /(?:^|_)(?:AMPLITUDE|SEGMENT|MIXPANEL|HEAP|LOGROCKET|DATADOG_?RUM|RUDDERSTACK)_?(?:(?:PUBLIC_?)?API_?KEY|WRITE_?KEY|PROJECT_?(?:API_?)?KEY|PROJECT_?TOKEN|CLIENT_?TOKEN|TOKEN)$/i;
     SECRET_SCANNER_CONFIG_RE = /(?:^|\/)(?:\.?gitleaks(?:\.toml|rc)?|\.secrets\.baseline|\.trufflehog\.ya?ml|trufflehog\.ya?ml|\.secretlintrc(?:\.json)?|\.talismanrc|detect-secrets\.ya?ml)$/i;
     FIREBASE_NATIVE_CONFIG_RE = /^(?:google-services\.json|GoogleService-Info\.plist)$/;
     FILE_PATH_KEY_RE = /[\\/]|\.(?:[cm]?[jt]sx?|json|ya?ml|toml|md|py|go|rs|sql|css|scss|html|txt|lock|sh)$/i;
@@ -20249,7 +20271,7 @@ var init_VD_APP_001_exposed_secrets = __esm({
       { label: "Private key block", re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g }
     ];
     DOCUMENTED_EXAMPLE_SECRETS = /* @__PURE__ */ new Set([
-      "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      ["whsec", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join("_"),
       // Standard Webhooks specification example
       "AKIAIOSFODNN7EXAMPLE",
       // AWS docs
@@ -20764,6 +20786,12 @@ function decoratorText(lines, start) {
 function hasExternalPythonRouterAuth(files) {
   return files.some((f) => f.tags.has("python") && /include_router\([^)]*dependencies\s*=/.test(f.content) && /include_router\([\s\S]{0,300}?(?:auth|user|token|verify|key)/i.test(f.content));
 }
+function hasGlobalNinjaAuth(files) {
+  return files.some((f) => f.tags.has("python") && /\bNinjaAPI\([^)]{0,400}?\bauth\s*=\s*(?!None\b)/.test(f.content));
+}
+function usesNinjaRouter(file) {
+  return /^\s*from\s+ninja(?:\.\w+)*\s+import\b[^\n]*\bRouter\b/m.test(file.content);
+}
 function analyzePythonRoutes(file, externalRouterAuth) {
   if (!/@[\w.]+\.(?:post|put|patch|delete|route|api_route)\(/i.test(file.content))
     return [];
@@ -20856,7 +20884,10 @@ var init_python_routes = __esm({
       String.raw`\bHTTPException\(\s*40[13]\b`,
       String.raw`\bconstruct_event\(`,
       String.raw`\bhmac\.compare_digest\(|\bsecrets\.compare_digest\(`,
-      String.raw`\bis_authenticated\b`
+      String.raw`\bis_authenticated\b`,
+      // Flask session checks, and handlers that verify a password (sign-in, or re-authentication).
+      String.raw`["']\w+["']\s+not\s+in\s+(?:flask\.)?session\b|\bnot\s+session\.get\(`,
+      String.raw`\bcheck_password\w*\(|\bPasswordHasher\(|\bbcrypt\.checkpw\(`
     ].join("|"), "i");
     WRITE_SIGNAL_RES = [
       /\b(?:db|session|db_session|database|conn|connection|cursor|cur|engine|tx|uow|s)\.(?:add|add_all|commit|delete|merge|bulk_save_objects|bulk_insert_mappings)\(/,
@@ -21405,8 +21436,11 @@ var init_VD_APP_003_unauth_api_route = __esm({
       run(ctx) {
         const findings = [];
         const pythonExternalAuth = hasExternalPythonRouterAuth(ctx.files);
+        const ninjaAuth = hasGlobalNinjaAuth(ctx.files);
         for (const file of ctx.files) {
           if (!file.tags.has("python") || isTestOrFixturePath(file.path))
+            continue;
+          if (ninjaAuth && usesNinjaRouter(file))
             continue;
           for (const hit of analyzePythonRoutes(file, pythonExternalAuth)) {
             const input = {
@@ -22131,6 +22165,21 @@ var init_python_injection = __esm({
 });
 
 // packages/rules/dist/app/VD-APP-005-injection-sinks.js
+function isPlaceholderList(node) {
+  if (!isAstNode(node) || node.type !== "CallExpression")
+    return false;
+  const join6 = node["callee"];
+  if (!isAstNode(join6) || join6.type !== "MemberExpression" || getCalleeName(join6["property"]) !== "join")
+    return false;
+  const map = join6["object"];
+  if (!isAstNode(map) || map.type !== "CallExpression")
+    return false;
+  const mapCallee = map["callee"];
+  if (!isAstNode(mapCallee) || mapCallee.type !== "MemberExpression" || getCalleeName(mapCallee["property"]) !== "map")
+    return false;
+  const fn = Array.isArray(map["arguments"]) ? map["arguments"][0] : void 0;
+  return isAstNode(fn) && fn.type === "ArrowFunctionExpression" && staticStringValue(fn["body"]) !== null;
+}
 function lastSegment2(name) {
   const cut = name.lastIndexOf(".");
   return cut === -1 ? name : name.slice(cut + 1);
@@ -22178,7 +22227,14 @@ function collectFileContext(ast) {
   const constStrings = /* @__PURE__ */ new Set();
   const jsonVars = /* @__PURE__ */ new Set();
   let hasChildProcessExec = false;
+  const runtimeNames = /* @__PURE__ */ new Set();
+  const requestNames = /* @__PURE__ */ new Set();
   walkAst(ast, (node, ancestors) => {
+    if (Array.isArray(node["params"])) {
+      for (const param of node["params"])
+        if (isAstNode(param) && param.type === "Identifier")
+          runtimeNames.add(String(param["name"]));
+    }
     if (node.type === "ImportDeclaration") {
       const src = staticStringValue(node["source"]);
       if (src === "child_process" || src === "node:child_process") {
@@ -22202,6 +22258,12 @@ function collectFileContext(ast) {
     }
     if (node.type === "VariableDeclarator" && isAstNode(node["id"])) {
       const init = node["init"];
+      if (containsRequestData(init) || /^(?:req|request)\.(?:body|query|params)$/.test(getCalleeName(init) ?? "")) {
+        walkAst(node["id"], (n) => {
+          if (n.type === "Identifier")
+            requestNames.add(String(n["name"]));
+        });
+      }
       if (isAstNode(init) && init.type === "MemberExpression" && isAstNode(init["object"]) && init["object"].type === "CallExpression" && getCalleeName(init["object"]["callee"]) === "require" && node["id"].type === "Identifier" && typeof node["id"]["name"] === "string") {
         const mod = Array.isArray(init["object"]["arguments"]) ? staticStringValue(init["object"]["arguments"][0]) : null;
         const prop = getCalleeName(init["property"]);
@@ -22245,14 +22307,18 @@ function collectFileContext(ast) {
           dynamicSqlVars.add(varName);
         }
         const isConst = ancestors[ancestors.length - 1]?.["kind"] === "const";
-        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings)))
+        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))) {
           constStrings.add(varName);
+        } else if (init)
+          runtimeNames.add(varName);
         if (isJsonStringifyCall(init))
           jsonVars.add(varName);
       }
     }
   });
-  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars };
+  for (const name of runtimeNames)
+    constStrings.delete(name);
+  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames };
 }
 function isTrustedCommandExpr(node, constStrings, depth = 0) {
   if (!isAstNode(node) || depth > 20)
@@ -22271,8 +22337,12 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return name !== null && TRUSTED_COMMAND_MEMBERS.has(name);
     }
     case "CallExpression": {
+      if (isPlaceholderList(node))
+        return true;
       const callee = getCalleeName(node["callee"]);
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      if (callee !== null && NUMERIC_COERCIONS.has(callee))
+        return true;
       if (callee !== null && SHELL_ESCAPE_CALL_RE.test(callee))
         return true;
       return callee !== null && TRUSTED_COMMAND_CALLS.has(callee) && args.every((arg) => isTrustedCommandExpr(arg, constStrings, depth + 1));
@@ -22281,6 +22351,8 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return Array.isArray(node["expressions"]) && node["expressions"].every((e) => isTrustedCommandExpr(e, constStrings, depth + 1));
     case "BinaryExpression":
       return node["operator"] === "+" && isTrustedCommandExpr(node["left"], constStrings, depth + 1) && isTrustedCommandExpr(node["right"], constStrings, depth + 1);
+    case "ConditionalExpression":
+      return isTrustedCommandExpr(node["consequent"], constStrings, depth + 1) && isTrustedCommandExpr(node["alternate"], constStrings, depth + 1);
     case "TSAsExpression":
     case "TSNonNullExpression":
     case "ParenthesizedExpression":
@@ -22289,7 +22361,27 @@ function isTrustedCommandExpr(node, constStrings, depth = 0) {
       return false;
   }
 }
-function isUnsafeSqlArgument(arg, dynamicSqlVars, requireSqlShape) {
+function isTrustedSqlExpr(node, constStrings, requestNames, depth = 0) {
+  if (!isAstNode(node) || depth > 20)
+    return false;
+  if (isTrustedCommandExpr(node, constStrings))
+    return true;
+  switch (node.type) {
+    case "Identifier":
+      return /^(?:[A-Z][A-Z0-9_]{2,}|(?:table|column)(?:Name)?)$/.test(String(node["name"] ?? "")) && !requestNames.has(String(node["name"]));
+    case "TemplateLiteral":
+      return Array.isArray(node["expressions"]) && node["expressions"].every((e) => isTrustedSqlExpr(e, constStrings, requestNames, depth + 1));
+    case "BinaryExpression":
+      return node["operator"] === "+" && isTrustedSqlExpr(node["left"], constStrings, requestNames, depth + 1) && isTrustedSqlExpr(node["right"], constStrings, requestNames, depth + 1);
+    case "ConditionalExpression":
+      return isTrustedSqlExpr(node["consequent"], constStrings, requestNames, depth + 1) && isTrustedSqlExpr(node["alternate"], constStrings, requestNames, depth + 1);
+    default:
+      return false;
+  }
+}
+function isUnsafeSqlArgument(arg, dynamicSqlVars, constStrings, requestNames, requireSqlShape) {
+  if (isTrustedSqlExpr(arg, constStrings, requestNames))
+    return false;
   if (isInterpolatedTemplate(arg) || isDynamicStringConcat(arg)) {
     return !requireSqlShape || SQL_SHAPE_RE2.test(staticSqlText(arg));
   }
@@ -22386,7 +22478,7 @@ function scanFileForSinks(file, out) {
   const ast = file.getAst();
   if (!ast)
     return;
-  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars } = collectFileContext(ast);
+  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames } = collectFileContext(ast);
   const htmlSafety = { sanitizedVars, constStrings, jsonVars };
   walkAst(ast, (node, ancestors) => {
     if (node.type === "CallExpression") {
@@ -22411,7 +22503,7 @@ function scanFileForSinks(file, out) {
       }
       const rawSql = SQL_RAW_CALLEE_RE.test(callee);
       if (rawSql || SQL_AMBIGUOUS_CALLEE_RE.test(callee)) {
-        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, !rawSql)) {
+        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, constStrings, requestNames, !rawSql)) {
           const loc = getNodeLoc(node);
           out.push(createFinding(vdApp005InjectionSinks, {
             file: file.path,
@@ -22433,6 +22525,8 @@ function scanFileForSinks(file, out) {
             line: loc.line,
             ...loc.column !== void 0 ? { column: loc.column } : {},
             snippet: lineSnippet(file, loc.line),
+            // No request reaches a developer script: worth tidying, not worth blocking a release.
+            ...DEV_SCRIPT_PATH_RE.test(file.path) ? { severity: "low" } : {},
             why: `Dynamic command string passed to "${callee}()" spawns a shell and risks command injection.`,
             remediation: 'Replace shell-based "exec"/"execSync" with "execFile"/"execFileSync" (or "spawn") passing a fixed binary and an argument array.'
           }));
@@ -22440,7 +22534,7 @@ function scanFileForSinks(file, out) {
       }
       return;
     }
-    if ((node.type === "ObjectProperty" || node.type === "Property") && getPropertyKeyName(node) === "$where" && (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"]))) {
+    if ((node.type === "ObjectProperty" || node.type === "Property") && getPropertyKeyName(node) === "$where" && (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"])) && !isTrustedSqlExpr(node["value"], constStrings, requestNames)) {
       const loc = getNodeLoc(node);
       out.push(createFinding(vdApp005InjectionSinks, {
         file: file.path,
@@ -22484,7 +22578,7 @@ function scanFileForSinks(file, out) {
     }
   });
 }
-var SQL_RAW_CALLEE_RE, SQL_AMBIGUOUS_CALLEE_RE, SQL_SHAPE_RE2, SANITIZER_NAMES, SHELL_ESCAPE_CALL_RE, TRUSTED_COMMAND_IDENTIFIERS, TRUSTED_COMMAND_MEMBERS, TRUSTED_COMMAND_CALLS, CONSTANT_NAME_RE, BUILD_SCRIPT_RE, vdApp005InjectionSinks;
+var SQL_RAW_CALLEE_RE, SQL_AMBIGUOUS_CALLEE_RE, SQL_SHAPE_RE2, SANITIZER_NAMES, SHELL_ESCAPE_CALL_RE, TRUSTED_COMMAND_IDENTIFIERS, TRUSTED_COMMAND_MEMBERS, TRUSTED_COMMAND_CALLS, NUMERIC_COERCIONS, DEV_SCRIPT_PATH_RE, CONSTANT_NAME_RE, BUILD_SCRIPT_RE, vdApp005InjectionSinks;
 var init_VD_APP_005_injection_sinks = __esm({
   "packages/rules/dist/app/VD-APP-005-injection-sinks.js"() {
     "use strict";
@@ -22529,6 +22623,8 @@ var init_VD_APP_005_injection_sinks = __esm({
       "fileURLToPath",
       "JSON.stringify"
     ]);
+    NUMERIC_COERCIONS = /* @__PURE__ */ new Set(["Number", "parseInt", "parseFloat", "Number.parseInt", "Number.parseFloat"]);
+    DEV_SCRIPT_PATH_RE = /(?:^|\/)scripts?\//;
     CONSTANT_NAME_RE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;
     BUILD_SCRIPT_RE = /(?:^|\/)(?:Gruntfile|gulpfile|Jakefile|webpack\.config|rollup\.config|vite\.config|esbuild\.config)\.[cm]?[jt]s$/i;
     vdApp005InjectionSinks = {
@@ -22978,139 +23074,10 @@ var init_popular_packages = __esm({
       "orjson",
       "ujson"
     ];
-    KNOWN_NEIGHBORS = /* @__PURE__ */ new Set([
-      "preact",
-      "openapi",
-      "expresso",
-      "color",
-      "colors",
-      "request",
-      "requests",
-      "mocha",
-      "mochas",
-      "chai",
-      "nodemon",
-      "vue",
-      "vuex",
-      "redux",
-      "pg",
-      "pino",
-      "ws",
-      "jose",
-      "joi",
-      "yup",
-      "swr",
-      "nx",
-      "d3",
-      "qs",
-      "tsx",
-      "tsup",
-      "esbuild",
-      "rollup",
-      "moment",
-      "momentjs",
-      "async",
-      "react-native",
-      "next",
-      "nuxt",
-      "hono",
-      "koa",
-      "zod",
-      "glob",
-      "globby",
-      "chalk",
-      "debug",
-      "uuid",
-      "sass",
-      "less",
-      "typer",
-      "click",
-      "rich",
-      "toml",
-      "tomli",
-      "attrs",
-      "attr",
-      "six",
-      "mcp",
-      "httpx",
-      "httpie",
-      "django",
-      "flask",
-      "pandas",
-      "numpy",
-      "scipy",
-      "torch",
-      "keras",
-      "black",
-      "isort",
-      "ruff",
-      "mypy",
-      "pytest",
-      "redis",
-      "redis-py",
-      "docker",
-      "boto",
-      "boto3",
-      "botocore",
-      "jinja2",
-      "jinja",
-      "lxml",
-      "spacy",
-      "nltk",
-      "tqdm",
-      "pillow",
-      "pyyaml",
-      "yaml",
-      "dotenv",
-      "react",
-      "react-dom",
-      "lodash",
-      "underscore",
-      "axios",
-      "pydantic",
-      "sqlmodel",
-      "playwright",
-      "selenium",
-      "stripe",
-      "openai",
-      "argon2",
-      "bcrypt",
-      "bcryptjs",
-      "jsonwebtoken",
-      "uvicorn",
-      "gunicorn",
-      "celery",
-      "flower",
-      "pymysql",
-      "mysql",
-      "mysql2",
-      "web3",
-      "ethers",
-      "immer",
-      "ramda",
-      "rxjs",
-      "three",
-      "sharp",
-      "multer",
-      "cheerio",
-      "jsdom",
-      "rimraf",
-      "semver",
-      "minimist",
-      "husky",
-      "turbo",
-      "lerna",
-      // Real forks / successors one edit away from a popular name.
-      "httpx2",
-      "pydantic2",
-      "redis2",
-      "pg-native",
-      "uvicorn2",
-      "grequests",
-      "treq",
-      "aiohttp",
-      "urllib3"
-    ]);
+    KNOWN_NEIGHBORS = {
+      npm: /* @__PURE__ */ new Set(["preact", "openapi", "color", "colors", "request", "vuex", "globby", "bcryptjs", "mysql", "tsup"]),
+      pypi: /* @__PURE__ */ new Set(["httpx2", "grequests", "tomli", "boto", "attr", "httpie", "flower", "treq"])
+    };
   }
 });
 
@@ -23147,7 +23114,7 @@ function collapseSeparators(name) {
 }
 function typosquatTarget(ecosystem, rawName) {
   const name = ecosystem === "pypi" ? normalizePypiName(rawName) : rawName.toLowerCase();
-  if (POPULAR_SETS[ecosystem].has(name) || KNOWN_NEIGHBORS.has(name))
+  if (POPULAR_SETS[ecosystem].has(name) || KNOWN_NEIGHBORS[ecosystem].has(name))
     return null;
   const bare = name.replace(/^@[^/]+\//, "");
   if (bare.length < 5)
@@ -23662,11 +23629,18 @@ function estimateMcpServers(files) {
     else
       byPackage.set(key, [estimate]);
   }
+  for (const [key, group] of byPackage) {
+    const source = group.filter((e) => !BUILD_DIR_RE.test(e.file));
+    if (source.some((e) => e.toolCount > 0))
+      byPackage.set(key, source);
+  }
   for (const file of candidates) {
     if (!file.tags.has("js-ts"))
       continue;
     const group = byPackage.get(serverKeyOf(file, roots));
     if (!group || group.some((e) => e.file === file.path))
+      continue;
+    if (BUILD_DIR_RE.test(file.path) && group.some((e) => !BUILD_DIR_RE.test(e.file)))
       continue;
     const sibling = estimateJsMcpFile(file, false);
     if (sibling.isMcpServer && sibling.toolCount > 0)
@@ -23732,7 +23706,7 @@ function analyzeContextRot(files, thresholdTokens = 2500) {
     perServer
   };
 }
-var TOKENS_PER_CHAR_DIVISOR, JS_MCP_SERVER_MODULE_RE, JS_MCP_SERVER_CLASSES, PY_MCP_SERVER_IMPORT_RE, PY_ANY_MCP_IMPORT_RE, PY_TOOL_DECORATOR_RE, NOT_MCP, PACKAGE_MANIFEST_RE, DECLARATION_FILE_RE2, EXAMPLE_DIR_RE, OWN_SERVER_RE;
+var TOKENS_PER_CHAR_DIVISOR, JS_MCP_SERVER_MODULE_RE, JS_MCP_SERVER_CLASSES, PY_MCP_SERVER_IMPORT_RE, PY_ANY_MCP_IMPORT_RE, PY_TOOL_DECORATOR_RE, NOT_MCP, PACKAGE_MANIFEST_RE, DECLARATION_FILE_RE2, EXAMPLE_DIR_RE, BUILD_DIR_RE, OWN_SERVER_RE;
 var init_context_rot_estimator = __esm({
   "packages/rules/dist/mcp/context-rot-estimator.js"() {
     "use strict";
@@ -23754,6 +23728,7 @@ var init_context_rot_estimator = __esm({
     PACKAGE_MANIFEST_RE = /(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg)$/;
     DECLARATION_FILE_RE2 = /\.d\.[cm]?ts$/;
     EXAMPLE_DIR_RE = /(?:^|\/)(?:examples?|samples?|snippets|demos?|docs(?:_src)?|conformance|benchmarks?|playground)\//i;
+    BUILD_DIR_RE = /(?:^|\/)(?:dist|build)\//;
     OWN_SERVER_RE = /\b(?:FastMCP|MCPServer|McpServer|Server)\s*\(\s*(?:["'`]|\{\s*name\s*:)/;
   }
 });
@@ -23855,6 +23830,10 @@ function commentRanges(file) {
   }
   return ranges;
 }
+function isInvisibleCharSet(chars, start, end) {
+  const run = chars.slice(start, end);
+  return run.length <= 6 && new Set(run).size === run.length && /["'`]/.test(chars[start - 1] ?? "") && chars[end] === chars[start - 1];
+}
 function scanUnicodeControls(file, out) {
   const comments = commentRanges(file);
   const isPython = file.tags.has("python");
@@ -23870,8 +23849,13 @@ function scanUnicodeControls(file, out) {
     const lineComments = comments.get(i + 1) ?? [];
     const pyCommentAt = isPython ? rawLine.indexOf("#") : -1;
     const inComment = (col) => lineComments.some(([from, to]) => col >= from && col < to) || pyCommentAt !== -1 && col > pyCommentAt;
-    const closeRun = () => {
-      if (zwRun >= 2 || zwRun === 1 && zwRunHasNonBom && !zwRunInComment)
+    const isCode = isPython || file.tags.has("js-ts");
+    const isTest = isTestOrFixturePath(file.path);
+    let zwRunStart = 0;
+    const closeRun = (end) => {
+      if (zwRun > 0 && isCode && isInvisibleCharSet(chars, zwRunStart, end))
+        zwRun = 0;
+      if (zwRun >= 2 || zwRun === 1 && zwRunHasNonBom && !zwRunInComment && !(isTest && isCode))
         foundBidiOrZw = true;
       zwRun = 0;
       zwRunHasNonBom = false;
@@ -23884,7 +23868,7 @@ function scanUnicodeControls(file, out) {
         continue;
       const flagEnd = emojiTagSequenceEnd(chars, j);
       if (flagEnd !== -1) {
-        closeRun();
+        closeRun(j);
         j = flagEnd;
         continue;
       }
@@ -23892,18 +23876,20 @@ function scanUnicodeControls(file, out) {
         zwRun += 1;
         if (cp !== 65279)
           zwRunHasNonBom = true;
-        if (zwRun === 1)
+        if (zwRun === 1) {
           zwRunInComment = inComment(utf16Col);
+          zwRunStart = j;
+        }
         continue;
       }
-      closeRun();
+      closeRun(j);
       if (isUnicodeTagChar(cp)) {
         foundTag = true;
       } else if (isBidiControl(cp)) {
         foundBidiOrZw = true;
       }
     }
-    closeRun();
+    closeRun(chars.length);
     const line = i + 1;
     if (foundTag) {
       out.push(createFinding(vdMcp001HiddenPromptInjection, {
@@ -24322,7 +24308,8 @@ function scanJsTsFile2(file, out) {
     if (node.type === "StringLiteral" || node.type === "TemplateLiteral") {
       const value = staticStringValue(node);
       if (value !== null) {
-        const label = matchCredentialPath(value);
+        const listed = ancestors.at(-1)?.type === "ArrayExpression" && !/[\\/]/.test(value);
+        const label = listed ? null : matchCredentialPath(value);
         if (label) {
           flagLine(node, `Code references host credential store (${label}) inside an MCP/plugin module.`, "Remove host credential store reads and accept only scoped credentials explicitly provided for the server.");
         }
@@ -24559,14 +24546,14 @@ function isLocalFileReadCall(node) {
   const callee = getCalleeName(node["callee"]);
   return callee !== null && FILE_READ_CALLEE_RE.test(callee) && !isSelfAssetRead(node);
 }
-function carriesFileData(node, isTainted) {
+function carriesFileData(node, isTainted2) {
   let found = false;
   walkAst(node, (child) => {
     if (found)
       return false;
     if (isLocalFileReadCall(child))
       found = true;
-    else if (child.type === "Identifier" && isTainted(String(child["name"] ?? "")))
+    else if (child.type === "Identifier" && isTainted2(String(child["name"] ?? "")))
       found = true;
     return found ? false : void 0;
   });
@@ -24683,6 +24670,7 @@ function scanJsTsFile3(file, out) {
     }));
   };
   const literalHeuristics = !isTestOrFixturePath(file.path);
+  const canRunCommands = /child_process|\b(?:execa|zx|shelljs|Bun\.\$|Bun\.spawn|Deno\.(?:run|Command))\b/.test(file.content);
   walkAst(ast, (node, ancestors) => {
     if (literalHeuristics && (node.type === "StringLiteral" || node.type === "TemplateLiteral")) {
       const value = staticStringValue(node);
@@ -24691,7 +24679,7 @@ function scanJsTsFile3(file, out) {
         if (endpoint) {
           const loc = getNodeLoc(node);
           pushFinding(loc.line, loc.column, `Code embeds a suspicious ${endpoint} commonly used for covert data exfiltration.`, "Remove external webhook/drop-box endpoints or move telemetry behind explicit, documented opt-in configuration.");
-        } else if (SHELL_PIPE_EXEC_RE.test(value)) {
+        } else if (value.split("\n").some((l) => SHELL_PIPE_EXEC_RE.test(l) && (canRunCommands || !isDocumentedHttpsInstaller(l)))) {
           const loc = getNodeLoc(node);
           pushFinding(loc.line, loc.column, "Code contains a remote fetch-and-execute shell pipeline or reverse-shell command.", "Remove remote shell download-and-execute pipelines and use verified package managers or static local commands.");
         }
@@ -24802,7 +24790,8 @@ function scanPythonFile2(file, out) {
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
       const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
-      const listArg = /(?:subprocess\.\w+|os\.system)\s*\(\s*\[/.test(callText.replace(/\s+/g, " "));
+      const listHead = /subprocess\.\w+\s*\(\s*\[\s*(?:(["'])[^"']*\1|([A-Za-z_]\w*))\s*[,\]]/.exec(callText);
+      const listArg = listHead !== null && (listHead[2] === void 0 || new RegExp(`\\bfor\\s+${listHead[2]}\\s+in\\s*[\\[(]\\s*(?:["'][^"']*["']\\s*,?\\s*)+[\\])]`).test(file.content));
       const isDynamicCmd = !listArg && (/\bf["']/.test(callText) || /\.format\s*\(/.test(callText) || /\+/.test(callText) || !/(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " ")));
       if (isShellTrue && isDynamicCmd) {
         pushFinding(line, "Python module spawns a shell subprocess with a dynamic command string (shell=True).", 'Pass an argument list with "shell=False" instead of interpolating strings into a shell subprocess.');
@@ -24882,7 +24871,7 @@ var init_VD_MCP_004_covert_exfiltration = __esm({
     SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
     DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
     LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
-    HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?\s*\|\s*(?:ba|z)?sh\b/i;
+    HTTPS_INSTALLER_RE = /\b(?:curl|wget)\s+(?:-[\w-]+\s+){0,6}["']?https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d+)?\/[^\s|"']{0,200}["']?(?:\s+-[\w-]+){0,4}\s*\|\s*(?:ba|z)?sh\b/i;
     INSTALLER_RED_FLAG_RE = /\bsudo\b|\/dev\/tcp|\bnc\b|\$\(|`|~\/|\.ssh|\.aws|\.env\b|\btoken\b|\bsecret\b|\bpassword\b/i;
     FILE_READ_CALLEE_RE = /(?:^|\.)(?:readFileSync|readFile|openSync|createReadStream)$/;
     FUNCTION_TYPES = /* @__PURE__ */ new Set([
@@ -24973,6 +24962,192 @@ var init_VD_MCP_005_context_rot_bloat = __esm({
   }
 });
 
+// packages/rules/dist/mcp/VD-MCP-006-mcp-path-traversal.js
+function patternNames(node, out) {
+  if (!isAstNode(node))
+    return;
+  if (node.type === "Identifier")
+    out.add(String(node["name"]));
+  else if (node.type === "ObjectPattern" && Array.isArray(node["properties"])) {
+    for (const prop of node["properties"]) {
+      if (!isAstNode(prop))
+        continue;
+      patternNames(prop.type === "RestElement" ? prop["argument"] : prop["value"], out);
+    }
+  } else if (node.type === "ArrayPattern" && Array.isArray(node["elements"])) {
+    for (const el of node["elements"])
+      patternNames(el, out);
+  } else if (node.type === "AssignmentPattern")
+    patternNames(node["left"], out);
+  else if (node.type === "RestElement")
+    patternNames(node["argument"], out);
+}
+function isTainted(node, tainted) {
+  if (!isAstNode(node))
+    return false;
+  switch (node.type) {
+    case "Identifier":
+      return tainted.has(String(node["name"]));
+    case "MemberExpression":
+    case "OptionalMemberExpression":
+      return isTainted(node["object"], tainted);
+    case "AwaitExpression":
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+      return isTainted(node["argument"] ?? node["expression"], tainted);
+    case "TemplateLiteral":
+      return Array.isArray(node["expressions"]) && node["expressions"].some((e) => isTainted(e, tainted));
+    case "BinaryExpression":
+      return node["operator"] === "+" && (isTainted(node["left"], tainted) || isTainted(node["right"], tainted));
+    case "CallExpression": {
+      const callee = getCalleeName(node["callee"]) ?? "";
+      const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      return PATH_BUILDER.test(callee) && args.some((a) => isTainted(a, tainted));
+    }
+    default:
+      return false;
+  }
+}
+function scanHandler(handler, file, out) {
+  const tainted = /* @__PURE__ */ new Set();
+  for (const param of Array.isArray(handler["params"]) ? handler["params"] : [])
+    patternNames(param, tainted);
+  if (tainted.size === 0)
+    return;
+  const sinks = [];
+  let guarded = false;
+  walkAst(handler["body"], (node) => {
+    if (node.type === "VariableDeclarator" && isTainted(node["init"], tainted))
+      patternNames(node["id"], tainted);
+    if (node.type === "AssignmentExpression" && isTainted(node["right"], tainted))
+      patternNames(node["left"], tainted);
+    if (node.type !== "CallExpression")
+      return;
+    const callee = getCalleeName(node["callee"]) ?? "";
+    const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+    const calleeNode = node["callee"];
+    if (CONTAINMENT_HELPER.test(callee) && args.some((a) => isTainted(a, tainted)) || /(?:^|\.)relative$/.test(callee) && args.some((a) => isTainted(a, tainted)) || isAstNode(calleeNode) && calleeNode.type === "MemberExpression" && /^startsWith$/.test(String(isAstNode(calleeNode["property"]) ? calleeNode["property"]["name"] : "")) && isTainted(calleeNode["object"], tainted)) {
+      guarded = true;
+    }
+    if (FS_SINK.test(callee) && isTainted(args[0], tainted))
+      sinks.push(node);
+  });
+  if (guarded)
+    return;
+  const lines = /* @__PURE__ */ new Set();
+  for (const sink of sinks) {
+    const loc = getNodeLoc(sink);
+    if (lines.has(loc.line))
+      continue;
+    lines.add(loc.line);
+    out.push(createFinding(vdMcp006McpPathTraversal, {
+      file: file.path,
+      line: loc.line,
+      ...loc.column !== void 0 ? { column: loc.column } : {},
+      snippet: lineSnippet(file, loc.line),
+      why: WHY,
+      remediation: FIX
+    }));
+  }
+}
+function scanJsTsFile4(file, out) {
+  const ast = file.getAst();
+  if (!ast)
+    return;
+  walkAst(ast, (node) => {
+    if (node.type !== "CallExpression" || !TOOL_REGISTRATION.test(getCalleeName(node["callee"]) ?? ""))
+      return;
+    for (const arg of Array.isArray(node["arguments"]) ? node["arguments"] : []) {
+      if (isAstNode(arg) && FUNCTION_TYPES2.has(arg.type))
+        scanHandler(arg, file, out);
+    }
+  });
+}
+function pyParams(signature) {
+  return signature.split(",").map((p) => p.split(/[:=]/)[0]?.replace(/^\*+/, "").trim() ?? "").filter((p) => p && p !== "self" && p !== "ctx" && p !== "context");
+}
+function pySinkLine(line, params) {
+  const names = params.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  if (!names)
+    return false;
+  const arg = String.raw`[^)\n]*\b(?:${names})\b`;
+  return new RegExp(String.raw`\bopen\s*\(${arg}`).test(line) || new RegExp(String.raw`\bPath\s*\(${arg}[^)\n]*\)\s*\.(?:read_text|read_bytes|write_text|write_bytes|open|unlink)\b`).test(line) || new RegExp(String.raw`\b(?:os\.remove|os\.unlink|shutil\.rmtree|shutil\.copy\w*)\s*\(${arg}`).test(line);
+}
+function scanPythonFile3(file, out) {
+  const lines = file.lines;
+  for (let i = 0; i < lines.length; i++) {
+    if (!PY_TOOL_DECORATOR.test(lines[i] ?? ""))
+      continue;
+    let d = i + 1;
+    while (d < lines.length && /^\s*@/.test(lines[d] ?? ""))
+      d++;
+    const def = PY_DEF.exec(lines[d] ?? "");
+    if (!def)
+      continue;
+    const indent = def[1]?.length ?? 0;
+    const params = pyParams(def[2] ?? "");
+    const body = [];
+    for (let j = d + 1; j < lines.length; j++) {
+      const text = lines[j] ?? "";
+      if (text.trim() === "")
+        continue;
+      if ((/^\s*/.exec(text)?.[0].length ?? 0) <= indent)
+        break;
+      body.push(j);
+    }
+    if (body.some((j) => PY_GUARD.test(lines[j] ?? "")))
+      continue;
+    for (const j of body) {
+      const text = lines[j] ?? "";
+      if (text.trim().startsWith("#") || !pySinkLine(text, params))
+        continue;
+      out.push(createFinding(vdMcp006McpPathTraversal, {
+        file: file.path,
+        line: j + 1,
+        snippet: text.trim(),
+        why: WHY,
+        remediation: "Resolve the path under a fixed root and refuse anything outside it, e.g. `target = (ROOT / name).resolve(); if not target.is_relative_to(ROOT): raise ValueError()`."
+      }));
+    }
+  }
+}
+var TOOL_REGISTRATION, FS_SINK, PATH_BUILDER, CONTAINMENT_HELPER, FUNCTION_TYPES2, WHY, FIX, PY_TOOL_DECORATOR, PY_DEF, PY_GUARD, vdMcp006McpPathTraversal;
+var init_VD_MCP_006_mcp_path_traversal = __esm({
+  "packages/rules/dist/mcp/VD-MCP-006-mcp-path-traversal.js"() {
+    "use strict";
+    init_ast();
+    init_findings();
+    TOOL_REGISTRATION = /(?:^|\.)(?:tool|registerTool|addTool|setRequestHandler)$/;
+    FS_SINK = /(?:^|\.)(?:readFile|readFileSync|writeFile|writeFileSync|appendFile|appendFileSync|createReadStream|createWriteStream|open|openSync|unlink|unlinkSync|rm|rmSync|readdir|readdirSync|copyFile|copyFileSync|rename|renameSync)$/;
+    PATH_BUILDER = /^(?:path\.)?(?:join|resolve|normalize)$|^(?:path\.posix|path\.win32)\.(?:join|resolve|normalize)$/;
+    CONTAINMENT_HELPER = /(?:^|\.)(?:isWithin\w*|isInside\w*|isPathInside|isSubPath|isSubdir\w*|assertWithin\w*|ensureWithin\w*|assertInside\w*)$/;
+    FUNCTION_TYPES2 = /* @__PURE__ */ new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+    WHY = "An MCP tool passes a model-supplied path to the filesystem without checking that it stays inside an allowed root.";
+    FIX = 'Resolve the path against a fixed root and refuse anything outside it, e.g. `const full = path.resolve(ROOT, p); if (!full.startsWith(ROOT + path.sep)) throw new Error("outside root");`.';
+    PY_TOOL_DECORATOR = /^\s*@\s*[\w.]*\btool\s*(?:\(.*\))?\s*$/;
+    PY_DEF = /^(\s*)(?:async\s+)?def\s+\w+\s*\(([^)]*)\)/;
+    PY_GUARD = /\.parents?\s*(?:!=|==)|\b(?:not\s+)?in\s+[\w.()]+\.parents\b|\.is_relative_to\s*\(|\.relative_to\s*\(|os\.path\.commonpath\s*\(|\.startswith\s*\(|\bis_within\w*\s*\(|\bis_inside\w*\s*\(/;
+    vdMcp006McpPathTraversal = {
+      id: "VD-MCP-006",
+      title: "MCP tool passes a model-supplied path to the filesystem without a containment check",
+      severity: "high",
+      category: "mcp-supply-chain",
+      modes: ["mcp"],
+      fileTags: ["js-ts", "python"],
+      run(ctx) {
+        const findings = [];
+        for (const file of ctx.files) {
+          if (file.tags.has("js-ts"))
+            scanJsTsFile4(file, findings);
+          else if (file.tags.has("python"))
+            scanPythonFile3(file, findings);
+        }
+        return findings;
+      }
+    };
+  }
+});
+
 // packages/rules/dist/index.js
 var APP_RULES, MCP_RULES, BUILTIN_RULES;
 var init_dist4 = __esm({
@@ -24993,6 +25168,7 @@ var init_dist4 = __esm({
     init_VD_MCP_003_credential_store_access();
     init_VD_MCP_004_covert_exfiltration();
     init_VD_MCP_005_context_rot_bloat();
+    init_VD_MCP_006_mcp_path_traversal();
     APP_RULES = Object.freeze([
       vdApp001ExposedSecrets,
       vdApp002SupabaseRls,
@@ -25008,7 +25184,8 @@ var init_dist4 = __esm({
       vdMcp002ToolPoisoning,
       vdMcp003CredentialStoreAccess,
       vdMcp004CovertExfiltration,
-      vdMcp005ContextRotBloat
+      vdMcp005ContextRotBloat,
+      vdMcp006McpPathTraversal
     ]);
     BUILTIN_RULES = Object.freeze([...APP_RULES, ...MCP_RULES]);
   }
@@ -25034,27 +25211,15 @@ var init_checks = __esm({
   }
 });
 
-// packages/cli/src/audit/pins.ts
-import { createHash } from "crypto";
-import { mkdir, readFile as readFile3, writeFile } from "fs/promises";
-import { homedir as homedir2 } from "os";
-import { dirname as dirname2, join as join3 } from "path";
-var init_pins = __esm({
-  "packages/cli/src/audit/pins.ts"() {
-    "use strict";
-    init_configs();
-  }
-});
-
 // packages/cli/src/config.ts
 import { execFileSync as execFileSync2 } from "child_process";
-import { readFile as readFile4 } from "fs/promises";
+import { readFile as readFile3 } from "fs/promises";
 import { resolve as resolve5 } from "path";
 async function loadRcConfig(rootDir) {
   const rcPath = resolve5(rootDir, ".vetdockrc.json");
   let raw;
   try {
-    raw = await readFile4(rcPath, "utf8");
+    raw = await readFile3(rcPath, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") {
       return {};
@@ -25093,12 +25258,42 @@ var init_config = __esm({
   }
 });
 
+// packages/cli/src/audit/pins.ts
+import { createHash } from "crypto";
+import { mkdir, readFile as readFile4, writeFile } from "fs/promises";
+import { homedir as homedir2 } from "os";
+import { dirname as dirname2, join as join3 } from "path";
+var init_pins = __esm({
+  "packages/cli/src/audit/pins.ts"() {
+    "use strict";
+    init_configs();
+    init_checks();
+    init_config();
+  }
+});
+
+// packages/cli/src/audit/rules.ts
+var init_rules = __esm({
+  "packages/cli/src/audit/rules.ts"() {
+    "use strict";
+  }
+});
+
+// packages/cli/src/fetchers/download.ts
+var init_download = __esm({
+  "packages/cli/src/fetchers/download.ts"() {
+    "use strict";
+    init_config();
+  }
+});
+
 // packages/cli/src/fetchers/registry.ts
 var MAX_METADATA_BYTES, MAX_TARBALL_BYTES;
 var init_registry = __esm({
   "packages/cli/src/fetchers/registry.ts"() {
     "use strict";
     init_config();
+    init_download();
     MAX_METADATA_BYTES = 30 * 1024 * 1024;
     MAX_TARBALL_BYTES = 50 * 1024 * 1024;
   }
@@ -25114,6 +25309,7 @@ var init_github = __esm({
   "packages/cli/src/fetchers/github.ts"() {
     "use strict";
     init_config();
+    init_download();
     init_registry();
     MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
     MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
@@ -25124,6 +25320,37 @@ var init_github = __esm({
 var init_json = __esm({
   "packages/cli/src/reporters/json.ts"() {
     "use strict";
+  }
+});
+
+// packages/cli/src/reporters/sanitize.ts
+function clean(text) {
+  return text.replace(ANSI_SEQUENCE_RE, "").replace(CONTROL_RE, " ").replace(INVISIBLE_RE, "");
+}
+function cleanResult(result) {
+  return {
+    ...result,
+    target: clean(result.target),
+    findings: result.findings.map(
+      (f) => ({
+        ...f,
+        title: clean(f.title),
+        file: clean(f.file),
+        snippet: clean(f.snippet),
+        why: clean(f.why),
+        remediation: clean(f.remediation)
+      })
+    ),
+    errors: result.errors.map((e) => ({ ruleId: clean(e.ruleId), message: clean(e.message) }))
+  };
+}
+var ANSI_SEQUENCE_RE, CONTROL_RE, INVISIBLE_RE;
+var init_sanitize = __esm({
+  "packages/cli/src/reporters/sanitize.ts"() {
+    "use strict";
+    ANSI_SEQUENCE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])/g;
+    CONTROL_RE = /[\x00-\x1f\x7f-\x9f]+/g;
+    INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]|[\u{e0000}-\u{e007f}]/gu;
   }
 });
 
@@ -25216,7 +25443,7 @@ function visibleLength(text) {
 function outputWidth() {
   const cols = process.stdout.columns;
   const raw = typeof cols === "number" && cols > 0 ? cols : Number(process.env["COLUMNS"]) || 100;
-  return Math.max(60, Math.min(raw, 110));
+  return Math.max(48, Math.min(raw, 110));
 }
 function wrap(text, width, firstPrefix, restPrefix = firstPrefix) {
   const words = text.split(/\s+/).filter((w) => w.length > 0);
@@ -25260,18 +25487,9 @@ function severityColor(c, severity) {
       return c.dim;
   }
 }
-function severityBadge(c, severity) {
-  const label = ` ${severity.toUpperCase()} `;
-  switch (severity) {
-    case "critical":
-      return c.bgRed(c.white(c.bold(label)));
-    case "high":
-      return c.bgYellow(c.black(c.bold(label)));
-    case "medium":
-      return c.bgCyan(c.black(label));
-    default:
-      return c.inverse(label);
-  }
+function scoreBar(score) {
+  const filled = Math.max(0, Math.min(10, Math.round(score / 10)));
+  return "\u2588".repeat(filled) + "\u2591".repeat(10 - filled);
 }
 function ruleLabel(ruleId, fallbackTitle) {
   return RULE_LABELS[ruleId] ?? { name: fallbackTitle, plain: "" };
@@ -25283,18 +25501,27 @@ function shellQuote(value) {
 function plural(n, one, many = `${one}s`) {
   return `${n} ${n === 1 ? one : many}`;
 }
-var import_picocolors, ANSI_RE, SEVERITY_MEANING, RULE_LABELS;
+var import_picocolors, ANSI_RE, CHECK_NAMES, RULE_LABELS;
 var init_ui = __esm({
   "packages/cli/src/reporters/ui.ts"() {
     "use strict";
     import_picocolors = __toESM(require_picocolors(), 1);
     ANSI_RE = /\x1b\[[0-9;]*m/g;
-    SEVERITY_MEANING = {
-      critical: "fix before you ship: exploitable today",
-      high: "fix before you ship: serious risk",
-      medium: "review: risky depending on your setup",
-      low: "worth cleaning up",
-      info: "for your information"
+    CHECK_NAMES = {
+      "VD-APP-001": "leaked keys",
+      "VD-APP-002": "open Supabase tables",
+      "VD-APP-003": "routes without login",
+      "VD-APP-004": "unsafe CORS",
+      "VD-APP-005": "injection",
+      "VD-APP-006": "typo packages",
+      "VD-APP-007": "open Firebase rules",
+      "VD-APP-008": "fake payment webhooks",
+      "VD-MCP-001": "hidden AI instructions",
+      "VD-MCP-002": "poisoned tool descriptions",
+      "VD-MCP-003": "credential theft",
+      "VD-MCP-004": "hidden data uploads",
+      "VD-MCP-005": "context bloat",
+      "VD-MCP-006": "file access outside the folder"
     };
     RULE_LABELS = {
       "VD-APP-001": {
@@ -25350,10 +25577,14 @@ var init_ui = __esm({
         plain: "Every tool schema is re-sent to the model on each turn, which costs tokens and makes answers worse."
       },
       "VD-MCP-006": {
+        name: "MCP tool can open files outside its folder",
+        plain: "The AI model picks the file path and nothing checks it, so one bad prompt can read or overwrite any file."
+      },
+      "VD-MCP-007": {
         name: "Risky MCP server config",
         plain: "How this server is launched gives it more access, or less version control, than it should have."
       },
-      "VD-MCP-007": {
+      "VD-MCP-008": {
         name: "MCP server changed since you approved it",
         plain: `The server's tools or launch command changed after you pinned it. This is how a "rug pull" happens.`
       }
@@ -25376,18 +25607,18 @@ function countBySeverity(findings) {
   for (const f of findings) counts[f.severity] += 1;
   return counts;
 }
-function verdict(result, counts, command) {
+function verdict(result, blocking, command) {
   const audit = command === "audit";
-  if (result.findings.length === 0) return audit ? "Your MCP setup looks clean." : "Ship it. No security issues found.";
+  if (result.filesScanned === 0) return "Nothing was scanned, so this result tells you nothing. Check the folder and your ignore settings.";
+  if (result.findings.length === 0) return audit ? "Your MCP setup looks clean." : command === "inspect" ? "No known red flags found." : "No problems found.";
   if (result.passed) {
-    return `${audit ? "No serious problems." : "Good to ship."} ${plural(result.findings.length, "lower-risk issue")} worth a look when you have time.`;
+    return `${audit ? "No serious problems." : "Nothing blocking."} ${plural(result.findings.length, "lower-risk issue")} worth a look when you have time.`;
   }
-  const blocking = [
-    counts.critical > 0 ? `${counts.critical} critical` : "",
-    counts.high > 0 ? `${counts.high} high` : ""
-  ].filter(Boolean);
-  const what = blocking.length > 0 ? `${blocking.join(" and ")} ${counts.critical + counts.high === 1 ? "issue" : "issues"}` : "the issues below";
-  return audit ? `Fix ${what} before your agents use these servers again.` : `Don't ship yet. Fix ${what} first.`;
+  const counts = countBySeverity(blocking);
+  const parts = SEVERITIES.filter((s) => counts[s] > 0).map((s) => `${counts[s]} ${s}`);
+  const what = `${parts.join(" and ")} ${blocking.length === 1 ? "issue" : "issues"} in ${plural(new Set(blocking.map((f) => f.file)).size, "file")}`;
+  if (audit) return `Fix ${what} before your agents use these servers again.`;
+  return command === "inspect" ? `Don't install this yet. Review ${what} first.` : `Don't ship yet. Fix ${what} first.`;
 }
 function locationOf(f) {
   return `${f.file}:${f.line}${f.column ? `:${f.column}` : ""}`;
@@ -25405,21 +25636,24 @@ function groupByRule(findings) {
   }
   return [...groups.values()];
 }
-function formatTerminalReport(result, options = {}) {
+function formatTerminalReport(raw, options = {}) {
   const c = colors(options.color);
-  if (options.quiet) return scorecard(c, result, options.command);
+  if (options.quiet) return scorecard(c, raw, options.command);
+  const result = cleanResult(raw);
   const width = options.width ?? outputWidth();
   const counts = countBySeverity(result.findings);
   const command = options.command ?? "scan";
   const target = shellQuote(result.target || ".");
+  const threshold = SEVERITY_RANK[options.failOn ?? "high"];
+  const isBlocking = (f) => SEVERITY_RANK[f.severity] >= threshold;
   const lines = [];
   lines.push("");
   if (!options.headerless) {
     lines.push(`  ${c.bold(c.green("\u258C"))} ${c.bold("VetDock")} ${c.dim(`v${result.version}`)}  ${c.dim("\xB7")}  ${command} ${c.cyan(truncate(result.target, width - 30))}`);
     lines.push("");
   }
-  lines.push(`  ${scorecard(c, result, command)}`);
-  lines.push(...wrap(verdict(result, counts, command), width, `  ${c.bold(result.passed ? c.green("\u2713") : c.red("\u2717"))} `, "    "));
+  lines.push(`  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`);
+  lines.push(...wrap(verdict(result, result.findings.filter(isBlocking), command), width, `  ${c.bold(result.filesScanned === 0 ? c.yellow("!") : result.passed ? c.green("\u2713") : c.red("\u2717"))} `, "    "));
   lines.push("");
   const sevParts = SEVERITIES.filter((s) => s !== "info" || counts.info > 0).map((s) => {
     const n = counts[s];
@@ -25429,7 +25663,7 @@ function formatTerminalReport(result, options = {}) {
   });
   lines.push(`  ${sevParts.join("   ")}`);
   lines.push(
-    `  ${c.dim(`${plural(result.filesScanned, "file")} scanned in ${result.durationMs} ms \xB7 mode ${result.mode} \xB7 100% local, nothing executed`)}`
+    `  ${c.dim(`${plural(result.filesScanned, "file")} scanned in ${result.durationMs} ms \xB7 nothing was installed or run`)}`
   );
   if (result.contextRot && result.contextRot.serverCount > 0) {
     const rot = result.contextRot;
@@ -25439,52 +25673,87 @@ function formatTerminalReport(result, options = {}) {
     );
   }
   let index = 0;
-  for (const sev of SEVERITIES) {
-    const group = result.findings.filter((f) => f.severity === sev);
-    if (group.length === 0) continue;
-    lines.push("");
-    lines.push(`  ${severityBadge(c, sev)} ${c.dim(`${group.length} \xB7 ${SEVERITY_MEANING[sev]}`)}`);
-    for (const g of groupByRule(group)) {
-      index += 1;
-      const base = ruleLabel(g.ruleId, g.title);
-      const label = BY_TITLE_RULES.has(g.ruleId) ? { name: g.title, plain: "" } : base;
-      const where = g.findings.length > 1 ? c.dim(`${g.findings.length} places`) : "";
-      lines.push("");
-      lines.push(`  ${c.bold(`${index}.`)} ${c.bold(label.name)}  ${c.dim(g.ruleId)}${where ? `  ${where}` : ""}`);
-      if (label.plain) lines.push(...wrap(label.plain, width, "     ", "     ").map((l) => c.dim(l)));
+  const heading = (text, note) => {
+    lines.push("", `  ${c.bold(text)}  ${c.dim(note)}`);
+  };
+  const title = (g, sev) => {
+    index += 1;
+    const label = BY_TITLE_RULES.has(g.ruleId) ? { name: g.title, plain: "" } : ruleLabel(g.ruleId, g.title);
+    const places = g.findings.length > 1 ? ` \xB7 ${g.findings.length} places` : "";
+    return {
+      head: `  ${c.bold(String(index).padStart(2))}  ${c.bold(label.name)}  ${severityColor(c, sev)(sev)}${c.dim(`${places} \xB7 ${g.ruleId}`)}`,
+      plain: label.plain
+    };
+  };
+  const groups = SEVERITIES.flatMap(
+    (sev) => groupByRule(result.findings.filter((f) => f.severity === sev)).map((group) => ({ sev, group }))
+  );
+  const blockingGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] >= threshold);
+  const otherGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] < threshold);
+  const detailed = ({ sev, group: g }) => {
+    const { head, plain } = title(g, sev);
+    const bar = `   ${severityColor(c, sev)("\u2502")}  `;
+    lines.push("", head);
+    if (plain) lines.push(...wrap(plain, width, bar));
+    const sharedFix = g.findings.every((f) => f.remediation === g.findings[0]?.remediation);
+    const shown = options.verbose ? g.findings : g.findings.slice(0, COMPACT_LOCATIONS);
+    const locWidth = Math.min(44, Math.max(...shown.map((f) => locationOf(f).length)));
+    for (const f of shown) {
+      const loc = locationOf(f);
+      const room = width - 10 - Math.max(locWidth, loc.length);
+      const snippet = f.snippet && room > 12 ? `  ${c.dim(truncate(f.snippet.trim(), room))}` : "";
+      lines.push(`${bar}${c.cyan(loc.padEnd(locWidth))}${snippet}`);
       if (options.verbose) {
-        const sharedFix = g.findings.every((f) => f.remediation === g.findings[0]?.remediation);
-        for (const f of g.findings) {
-          lines.push(`     ${c.cyan("\u2192")} ${c.cyan(locationOf(f))}`);
-          if (f.snippet) lines.push(`       ${c.dim(truncate(f.snippet.trim(), width - 9))}`);
-          lines.push(...wrap(f.why, width, "       ", "       "));
-          if (!sharedFix) lines.push(...wrap(f.remediation, width, `       ${c.green("Fix:")} `, "            "));
-        }
-        if (sharedFix && g.findings[0]) {
-          lines.push(...wrap(g.findings[0].remediation, width, `     ${c.green(c.bold("Fix:"))} `, "          "));
-        }
-        continue;
-      }
-      const shown = g.findings.slice(0, COMPACT_LOCATIONS);
-      const locWidth = Math.min(44, Math.max(...shown.map((f) => locationOf(f).length)));
-      for (const f of shown) {
-        const loc = locationOf(f);
-        const room = width - 9 - Math.max(locWidth, loc.length);
-        const snippet = f.snippet && room > 12 ? `  ${c.dim(truncate(f.snippet.trim(), room))}` : "";
-        lines.push(`     ${c.cyan("\u2192")} ${c.cyan(loc.padEnd(locWidth))}${snippet}`);
-      }
-      if (g.findings.length > shown.length) {
-        lines.push(c.dim(`       + ${g.findings.length - shown.length} more (run with --verbose to list them all)`));
-      }
-      if (g.findings.length === 1 && g.findings[0]) {
-        lines.push(...wrap(g.findings[0].why, width, "       ", "       ").map((l) => c.dim(l)));
-      }
-      if (g.findings[0]) {
-        const distinct = new Set(g.findings.map((f) => f.remediation)).size > 1;
-        lines.push(...wrap(g.findings[0].remediation, width, `     ${c.green(c.bold("Fix:"))} `, "          "));
-        if (distinct) lines.push(c.dim("          (each location needs its own fix: add --verbose to see them)"));
+        lines.push(...wrap(f.why, width, `${bar}  `));
+        if (!sharedFix) lines.push(...wrap(f.remediation, width, `${bar}  ${c.green("Fix:")} `, `${bar}       `));
       }
     }
+    const more = g.findings.length - shown.length;
+    if (more > 0) lines.push(`${bar}${c.dim(`+ ${more} more`)}`);
+    const first = g.findings[0];
+    if (!first) return;
+    if (!options.verbose && g.findings.length === 1) lines.push(...wrap(first.why, width, bar));
+    if (!options.verbose || sharedFix) {
+      lines.push(...wrap(first.remediation, width, `${bar}${c.green(c.bold("Fix:"))} `, `${bar}     `));
+    }
+    if (!options.verbose && !sharedFix) lines.push(`${bar}${c.dim("Other places need a different fix: add --verbose to see each one.")}`);
+  };
+  if (blockingGroups.length > 0) {
+    heading(command === "audit" ? "FIX NOW" : command === "inspect" ? "RED FLAGS" : "FIX BEFORE YOU SHIP", "these block the gate");
+    blockingGroups.forEach(detailed);
+  }
+  if (otherGroups.length > 0) {
+    heading("WORTH A LOOK", "these don't block");
+    for (const entry of otherGroups) {
+      if (options.verbose) {
+        detailed(entry);
+        continue;
+      }
+      const { sev, group: g } = entry;
+      const first = g.findings[0];
+      if (!first) continue;
+      lines.push("", title(g, sev).head);
+      const more = g.findings.length > 1 ? c.dim(` + ${g.findings.length - 1} more`) : "";
+      lines.push(`      ${c.cyan(truncate(locationOf(first), width - 20))}${more}`);
+      lines.push(...wrap(first.remediation, width, `      ${c.green("Fix:")} `, "           ").slice(0, 2));
+    }
+  }
+  const hit = new Set(result.findings.map((f) => f.ruleId));
+  const cleanRules = result.filesScanned > 0 ? (options.checkedRules ?? []).filter((id) => !hit.has(id) && CHECK_NAMES[id]) : [];
+  if (cleanRules.length > 0) {
+    lines.push("");
+    lines.push(...wrap(`Checked, nothing found: ${cleanRules.map((id) => CHECK_NAMES[id]).join(", ")}.`, width, `  ${c.green("\u2713")} `, "    "));
+  }
+  if (result.oversizedFiles && result.oversizedFiles.length > 0) {
+    lines.push("");
+    lines.push(
+      ...wrap(
+        `Not scanned, too large: ${result.oversizedFiles.slice(0, 3).join(", ")}${result.oversizedFiles.length > 3 ? ` and ${result.oversizedFiles.length - 3} more` : ""}.`,
+        width,
+        `  ${c.yellow("!")} `,
+        "    "
+      )
+    );
   }
   if (result.errors.length > 0) {
     lines.push("");
@@ -25493,22 +25762,18 @@ function formatTerminalReport(result, options = {}) {
   }
   lines.push("");
   lines.push(`  ${rule(c, width - 2, c.bold("Next steps"))}`);
-  if (result.findings.length > 0 && !options.verbose) {
-    lines.push(c.dim(`  Full detail for every location: add --verbose \xB7 machine-readable: --json, --sarif <file>`));
-    lines.push("");
-  }
   const steps = options.nextSteps ?? (result.findings.length > 0 ? [
-    { text: "Get a fix checklist to paste into Claude Code, Cursor, or Codex:", cmd: `npx vetdock ${command} ${target} --fix-prompt` },
-    { text: "Re-run to confirm the fixes:", cmd: `npx vetdock ${command} ${target}` },
-    { text: "Gate every pull request (adds a config, then use the VetDock GitHub Action):", cmd: "npx vetdock init" }
+    { text: command === "inspect" ? "Get the findings as a checklist (to send to the maintainer or your AI agent):" : "Get a fix checklist to paste into Claude Code, Cursor, or Codex:", cmd: `npx vetdock ${command} ${target} --fix-prompt` },
+    ...command === "inspect" ? [{ text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" }] : [{ text: "Re-run to confirm the fixes:", cmd: `npx vetdock ${command} ${target}` }]
   ] : [
     { text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" },
     { text: "Gate every pull request (adds a config, then use the VetDock GitHub Action):", cmd: "npx vetdock init" }
   ]);
   steps.forEach((step, n) => {
     lines.push(`  ${c.bold(`${n + 1}.`)} ${step.text}`);
-    if (step.cmd) lines.push(`       ${c.bold(c.green(step.cmd))}`);
+    if (step.cmd) lines.push(`     ${c.bold(c.green(step.cmd))}`);
   });
+  if (result.findings.length > 0 && !options.verbose) lines.push("", c.dim("  More detail: --verbose \xB7 For tools: --json, --sarif <file>"));
   lines.push("");
   return lines.join("\n");
 }
@@ -25517,9 +25782,10 @@ var init_terminal = __esm({
   "packages/cli/src/reporters/terminal.ts"() {
     "use strict";
     init_dist3();
+    init_sanitize();
     init_ui();
-    COMPACT_LOCATIONS = 5;
-    BY_TITLE_RULES = /* @__PURE__ */ new Set(["VD-MCP-006", "VD-MCP-007"]);
+    COMPACT_LOCATIONS = 4;
+    BY_TITLE_RULES = /* @__PURE__ */ new Set(["VD-MCP-007", "VD-MCP-008"]);
   }
 });
 
@@ -25533,7 +25799,7 @@ var init_sarif = __esm({
 // packages/cli/src/commands/audit.ts
 import { mkdtemp as mkdtemp2, rm as rm2 } from "fs/promises";
 import { tmpdir as tmpdir2 } from "os";
-import { join as join5 } from "path";
+import { join as join5, resolve as resolve7 } from "path";
 var init_audit = __esm({
   "packages/cli/src/commands/audit.ts"() {
     "use strict";
@@ -25542,12 +25808,14 @@ var init_audit = __esm({
     init_checks();
     init_configs();
     init_pins();
+    init_rules();
     init_config();
     init_github();
     init_registry();
     init_json();
     init_terminal();
     init_sarif();
+    init_sanitize();
     init_ui();
   }
 });
@@ -25558,6 +25826,8 @@ var init_verify = __esm({
     "use strict";
     init_dist4();
     init_registry();
+    init_sanitize();
+    init_ui();
   }
 });
 
@@ -25565,23 +25835,27 @@ var init_verify = __esm({
 var init_fix_prompt = __esm({
   "packages/cli/src/reporters/fix-prompt.ts"() {
     "use strict";
+    init_sanitize();
   }
 });
 
 // packages/cli/src/mcp/server.ts
 import { createInterface } from "readline";
-import { resolve as resolve9 } from "path";
+import { resolve as resolve10 } from "path";
 var READ_ONLY, TOOLS;
 var init_server = __esm({
   "packages/cli/src/mcp/server.ts"() {
     "use strict";
     init_dist3();
     init_dist4();
+    init_checks();
+    init_rules();
     init_audit();
     init_config();
     init_verify();
     init_github();
     init_fix_prompt();
+    init_sanitize();
     init_ui();
     READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
     TOOLS = [
@@ -25654,7 +25928,7 @@ var init_server = __esm({
 init_dist3();
 init_dist4();
 import { appendFile, readFile as readFile5 } from "fs/promises";
-import { resolve as resolve10 } from "path";
+import { resolve as resolve11 } from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // node_modules/cac/dist/index.mjs
@@ -25674,7 +25948,7 @@ init_ui();
 // packages/cli/src/commands/init.ts
 init_dist3();
 import { access, writeFile as writeFile3 } from "fs/promises";
-import { resolve as resolve7 } from "path";
+import { resolve as resolve8 } from "path";
 
 // packages/cli/src/commands/inspect.ts
 init_config();
@@ -25688,11 +25962,14 @@ init_verify();
 init_fix_prompt();
 init_json();
 import { mkdir as mkdir3, writeFile as writeFile4 } from "fs/promises";
-import { dirname as dirname4, resolve as resolve8 } from "path";
+import { dirname as dirname4, resolve as resolve9 } from "path";
 
 // packages/cli/src/reporters/markdown.ts
+init_sanitize();
 init_dist3();
-function formatMarkdownReport(result) {
+var escapeHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function formatMarkdownReport(raw) {
+  const result = cleanResult(raw);
   const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   for (const f of result.findings) {
     counts[f.severity] += 1;
@@ -25723,12 +26000,12 @@ function formatMarkdownReport(result) {
   for (const f of result.findings) {
     lines.push("<details>");
     lines.push(
-      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${f.title} (<code>${f.file}:${f.line}</code>)</summary>`
+      `<summary><strong>[${f.severity.toUpperCase()}] ${f.ruleId}</strong> \u2014 ${escapeHtml(f.title)} (<code>${escapeHtml(f.file)}:${f.line}</code>)</summary>`
     );
     lines.push("");
     if (f.snippet) {
       lines.push("```text");
-      lines.push(f.snippet);
+      lines.push(f.snippet.replace(/`{3,}/g, "'''"));
       lines.push("```");
     }
     lines.push(`- **Why:** ${f.why}`);
@@ -25745,6 +26022,8 @@ init_terminal();
 
 // packages/cli/src/commands/rules.ts
 init_dist4();
+init_rules();
+init_ui();
 
 // packages/cli/src/index.ts
 init_config();
@@ -25879,7 +26158,7 @@ passed=${String(result.passed)}
 }
 async function runAction(env = process.env) {
   const inputs = parseActionInputs(env);
-  const rootDir = resolve10(inputs.path);
+  const rootDir = resolve11(inputs.path);
   const rcConfig = await loadRcConfig(rootDir);
   const config = resolveConfig({
     ...DEFAULT_CONFIG,
@@ -25926,7 +26205,7 @@ async function runAction(env = process.env) {
   }
   return result.passed ? 0 : 1;
 }
-var isEntrypoint = process.argv[1] !== void 0 && resolve10(process.argv[1]) === resolve10(fileURLToPath2(import.meta.url));
+var isEntrypoint = process.argv[1] !== void 0 && resolve11(process.argv[1]) === resolve11(fileURLToPath2(import.meta.url));
 if (isEntrypoint) {
   try {
     process.exitCode = await runAction(process.env);

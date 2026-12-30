@@ -2,19 +2,22 @@
 /**
  * Real-world accuracy check for VetDock.
  *
- *   npm run build && node scripts/accuracy.mjs [--json] [--only owner/repo]
+ *   npm run build && node scripts/accuracy.mjs [--held-out] [--json] [--only owner/repo]
  *
  * Downloads each public repository below as a tarball (read only, nothing is
  * installed or run), scans it with every rule, and compares each finding with a
- * hand-written verdict in scripts/accuracy-labels.json:
+ * reviewed verdict in scripts/accuracy-labels.json:
  *
  *   "tp"  the finding is correct (the code really does what the finding says)
  *   "fp"  the finding is wrong
  *
  * Precision = tp / (tp + fp). Findings without a verdict are listed as
  * "unreviewed" so a new rule or a changed repository never inflates the score.
+ *
+ * REPOS is the tuning set: rules were fixed against it, so its score flatters.
+ * HELD_OUT was chosen before it was ever scanned; its first run is the fairer number.
  */
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,24 +63,67 @@ export const REPOS = [
   "fportantier/vulpy",
 ];
 
+export const HELD_OUT = [
+  // App starters
+  "nextjs/saas-starter",
+  "ixartz/SaaS-Boilerplate",
+  "boxyhq/saas-starter-kit",
+  "Nutlope/roomGPT",
+  "vercel/platforms",
+  "vercel/commerce",
+  "dubinc/oss-gallery",
+  "cookiecutter/cookiecutter-django",
+  "zhanymkanov/fastapi-best-practices",
+  "nsidnev/fastapi-realworld-example-app",
+  // MCP servers
+  "makenotion/notion-mcp-server",
+  "exa-labs/exa-mcp-server",
+  "firecrawl/firecrawl-mcp-server",
+  "stripe/agent-toolkit",
+  "cloudflare/mcp-server-cloudflare",
+  "qdrant/mcp-server-qdrant",
+  "tavily-ai/tavily-mcp",
+  "getsentry/sentry-mcp",
+  "wonderwhy-er/DesktopCommanderMCP",
+  "sooperset/mcp-atlassian",
+  "elevenlabs/elevenlabs-mcp",
+  // Deliberately vulnerable
+  "erev0s/VAmPI",
+  "adeyosemanputra/pygoat",
+  "juice-shop/juice-shop",
+];
+
 if (!existsSync(CLI)) {
   console.error('Missing packages/cli/dist/cli.mjs. Run "npm run build" first.');
   process.exit(2);
 }
 
 function scan(repo) {
-  try {
-    const out = execFileSync(process.execPath, [CLI, "inspect", `https://github.com/${repo}`, "--mode", "all", "--json", "--no-color"], {
-      encoding: "utf8",
-      maxBuffer: 256 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    return JSON.parse(out);
-  } catch (error) {
-    if (error.status === 1 && typeof error.stdout === "string" && error.stdout.trim()) return JSON.parse(error.stdout);
-    return { error: String(error.stderr || error.message).trim().split("\n")[0] };
-  }
+  return new Promise((done) => {
+    execFile(
+      process.execPath,
+      [CLI, "inspect", `https://github.com/${repo}`, "--mode", "all", "--json", "--no-color"],
+      { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        // Exit code 1 only means the gate blocked: the report is still on stdout.
+        if ((!error || error.code === 1) && stdout.trim()) done(JSON.parse(stdout));
+        else done({ error: String(stderr || error?.message).trim().split("\n")[0] });
+      },
+    );
+  });
 }
+
+const targets = only ? [only] : args.includes("--held-out") ? HELD_OUT : REPOS;
+const results = new Array(targets.length);
+let next = 0;
+await Promise.all(
+  Array.from({ length: 5 }, async () => {
+    while (next < targets.length) {
+      const i = next++;
+      results[i] = await scan(targets[i]);
+    }
+  }),
+);
 
 const rows = [];
 const perRule = {};
@@ -85,8 +131,8 @@ let tp = 0;
 let fp = 0;
 let unreviewed = 0;
 
-for (const repo of only ? [only] : REPOS) {
-  const result = scan(repo);
+for (const [i, repo] of targets.entries()) {
+  const result = results[i];
   if (result.error) {
     rows.push({ repo, error: result.error });
     continue;
@@ -100,12 +146,12 @@ for (const repo of only ? [only] : REPOS) {
     if (verdict === "tp") tp += 1;
     else if (verdict === "fp") fp += 1;
     else unreviewed += 1;
-    return { key, severity: f.severity, verdict, note: labels[key]?.note ?? "", why: f.why };
+    return { key, severity: f.severity, verdict, snippet: f.snippet, note: labels[key]?.note ?? "", why: f.why };
   });
   rows.push({ repo, files: result.filesScanned, ms: result.durationMs, grade: result.grade, findings });
 }
 
-const precision = tp + fp > 0 ? tp / (tp + fp) : 1;
+const precision = tp + fp > 0 ? tp / (tp + fp) : null;
 const summary = { repos: rows.length, tp, fp, unreviewed, precision, perRule, rows };
 
 if (AS_JSON) {
@@ -122,7 +168,7 @@ if (AS_JSON) {
   }
   console.log("");
   console.log(`  Findings: ${tp + fp + unreviewed}  ·  true positives ${tp}  ·  false positives ${fp}  ·  unreviewed ${unreviewed}`);
-  console.log(`  Precision: ${(precision * 100).toFixed(1)}%`);
+  console.log(`  Precision: ${precision === null ? "n/a (no reviewed findings)" : `${(precision * 100).toFixed(1)}%`}`);
   for (const [rule, c] of Object.entries(perRule).sort()) {
     console.log(`    ${rule}  tp ${c.tp}  fp ${c.fp}${c.unreviewed ? `  unreviewed ${c.unreviewed}` : ""}`);
   }

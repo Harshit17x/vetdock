@@ -32,7 +32,7 @@ export type {
 export { createLazyAstGetter, isJsTsPath, JS_TS_EXTENSIONS } from "./parsers/js-ast.js";
 export { maskSecret, redactSnippet, REDACTION_MASK, shannonEntropy } from "./redactor.js";
 export { ALWAYS_IGNORED, listGitTrackedFiles, MAX_FILE_BYTES, walkWorkspace } from "./walker.js";
-export type { WalkResult } from "./walker.js";
+export type { WalkOptions, WalkResult } from "./walker.js";
 export { classifyFile } from "./classifier.js";
 export { calculateScore } from "./scorer.js";
 export type { ScoreResult } from "./scorer.js";

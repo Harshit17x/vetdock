@@ -12,7 +12,7 @@ import {
 } from "../utils/ast.js";
 import { createFinding, type FindingInput } from "../utils/findings.js";
 import { isTestOrFixturePath } from "../utils/paths.js";
-import { analyzePythonRoutes, hasExternalPythonRouterAuth } from "./python-routes.js";
+import { analyzePythonRoutes, hasExternalPythonRouterAuth, hasGlobalNinjaAuth, usesNinjaRouter } from "./python-routes.js";
 
 const MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const EXPRESS_MUTATION_METHODS = new Set(["post", "put", "patch", "delete"]);
@@ -571,8 +571,10 @@ export const vdApp003UnauthApiRoute: Rule = {
 
     // FastAPI / Flask handlers: decorator + indentation analysis (no Python parser needed).
     const pythonExternalAuth = hasExternalPythonRouterAuth(ctx.files);
+    const ninjaAuth = hasGlobalNinjaAuth(ctx.files);
     for (const file of ctx.files) {
       if (!file.tags.has("python") || isTestOrFixturePath(file.path)) continue;
+      if (ninjaAuth && usesNinjaRouter(file)) continue;
       for (const hit of analyzePythonRoutes(file, pythonExternalAuth)) {
         const input: FindingInput = {
           file: file.path,

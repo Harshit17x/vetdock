@@ -46,6 +46,9 @@ const AUTH_SIGNAL_RE = new RegExp(
     String.raw`\bconstruct_event\(`,
     String.raw`\bhmac\.compare_digest\(|\bsecrets\.compare_digest\(`,
     String.raw`\bis_authenticated\b`,
+    // Flask session checks, and handlers that verify a password (sign-in, or re-authentication).
+    String.raw`["']\w+["']\s+not\s+in\s+(?:flask\.)?session\b|\bnot\s+session\.get\(`,
+    String.raw`\bcheck_password\w*\(|\bPasswordHasher\(|\bbcrypt\.checkpw\(`,
   ].join("|"),
   "i",
 );
@@ -199,6 +202,15 @@ export function hasExternalPythonRouterAuth(files: readonly ScannedFile[]): bool
       /include_router\([^)]*dependencies\s*=/.test(f.content) &&
       /include_router\([\s\S]{0,300}?(?:auth|user|token|verify|key)/i.test(f.content),
   );
+}
+
+/** Django Ninja: `NinjaAPI(auth=…)` protects every router attached to it. */
+export function hasGlobalNinjaAuth(files: readonly ScannedFile[]): boolean {
+  return files.some((f) => f.tags.has("python") && /\bNinjaAPI\([^)]{0,400}?\bauth\s*=\s*(?!None\b)/.test(f.content));
+}
+
+export function usesNinjaRouter(file: ScannedFile): boolean {
+  return /^\s*from\s+ninja(?:\.\w+)*\s+import\b[^\n]*\bRouter\b/m.test(file.content);
 }
 
 export function analyzePythonRoutes(file: ScannedFile, externalRouterAuth: boolean): PythonRouteFinding[] {

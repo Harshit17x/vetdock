@@ -65,6 +65,25 @@ const TRUSTED_COMMAND_CALLS: ReadonlySet<string> = new Set([
   "JSON.stringify",
 ]);
 
+/** Coercions whose result is a number: it cannot carry SQL, JavaScript or shell syntax. */
+const NUMERIC_COERCIONS: ReadonlySet<string> = new Set(["Number", "parseInt", "parseFloat", "Number.parseInt", "Number.parseFloat"]);
+
+/** Command-line tooling run by the project's own developers, never reached by a request. */
+const DEV_SCRIPT_PATH_RE = /(?:^|\/)scripts?\//;
+
+/** `ids.map(() => "?").join(", ")`: a list of bind placeholders, the standard way to build `IN (…)`. */
+function isPlaceholderList(node: unknown): boolean {
+  if (!isAstNode(node) || node.type !== "CallExpression") return false;
+  const join = node["callee"];
+  if (!isAstNode(join) || join.type !== "MemberExpression" || getCalleeName(join["property"]) !== "join") return false;
+  const map = join["object"];
+  if (!isAstNode(map) || map.type !== "CallExpression") return false;
+  const mapCallee = map["callee"];
+  if (!isAstNode(mapCallee) || mapCallee.type !== "MemberExpression" || getCalleeName(mapCallee["property"]) !== "map") return false;
+  const fn = Array.isArray(map["arguments"]) ? map["arguments"][0] : undefined;
+  return isAstNode(fn) && fn.type === "ArrowFunctionExpression" && staticStringValue(fn["body"]) !== null;
+}
+
 function lastSegment(name: string): string {
   const cut = name.lastIndexOf(".");
   return cut === -1 ? name : name.slice(cut + 1);
@@ -116,6 +135,8 @@ function collectFileContext(ast: unknown): {
   constStrings: Set<string>;
   /** Variables initialised with `JSON.stringify(…)` (safe inside a JSON-LD script). */
   jsonVars: Set<string>;
+  /** Variables read from a request. */
+  requestNames: Set<string>;
 } {
   const childProcessNamespaces = new Set<string>(["child_process", "childProcess"]);
   const execFunctions = new Set<string>(["execSync"]);
@@ -124,8 +145,15 @@ function collectFileContext(ast: unknown): {
   const constStrings = new Set<string>();
   const jsonVars = new Set<string>();
   let hasChildProcessExec = false;
+  // The sets above are keyed by name for the whole file, so a name that is also a parameter
+  // or a runtime value in another function must not be trusted.
+  const runtimeNames = new Set<string>();
+  const requestNames = new Set<string>();
 
   walkAst(ast, (node, ancestors) => {
+    if (Array.isArray(node["params"])) {
+      for (const param of node["params"]) if (isAstNode(param) && param.type === "Identifier") runtimeNames.add(String(param["name"]));
+    }
     if (node.type === "ImportDeclaration") {
       const src = staticStringValue(node["source"]);
       if (src === "child_process" || src === "node:child_process") {
@@ -149,6 +177,11 @@ function collectFileContext(ast: unknown): {
 
     if (node.type === "VariableDeclarator" && isAstNode(node["id"])) {
       const init = node["init"];
+      if (containsRequestData(init) || /^(?:req|request)\.(?:body|query|params)$/.test(getCalleeName(init) ?? "")) {
+        walkAst(node["id"], (n) => {
+          if (n.type === "Identifier") requestNames.add(String(n["name"]));
+        });
+      }
 
       // const exec = require("child_process").exec;
       if (
@@ -214,13 +247,16 @@ function collectFileContext(ast: unknown): {
         }
         // Only `const`: a `let` string can be reassigned with request data later.
         const isConst = ancestors[ancestors.length - 1]?.["kind"] === "const";
-        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))) constStrings.add(varName);
+        if (isConst && (staticStringValue(init) !== null || isTrustedCommandExpr(init, constStrings))) {
+          constStrings.add(varName);
+        } else if (init) runtimeNames.add(varName);
         if (isJsonStringifyCall(init)) jsonVars.add(varName);
       }
     }
   });
 
-  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars };
+  for (const name of runtimeNames) constStrings.delete(name);
+  return { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames };
 }
 
 /** Static strings, file-level constants, and process / path values a request cannot influence. */
@@ -238,8 +274,10 @@ function isTrustedCommandExpr(node: unknown, constStrings: ReadonlySet<string>, 
       return name !== null && TRUSTED_COMMAND_MEMBERS.has(name);
     }
     case "CallExpression": {
+      if (isPlaceholderList(node)) return true;
       const callee = getCalleeName(node["callee"]);
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+      if (callee !== null && NUMERIC_COERCIONS.has(callee)) return true;
       if (callee !== null && SHELL_ESCAPE_CALL_RE.test(callee)) return true; // shellEscape(x), shellQuote(x), quote([x])
       return (
         callee !== null &&
@@ -255,6 +293,11 @@ function isTrustedCommandExpr(node: unknown, constStrings: ReadonlySet<string>, 
         isTrustedCommandExpr(node["left"], constStrings, depth + 1) &&
         isTrustedCommandExpr(node["right"], constStrings, depth + 1)
       );
+    case "ConditionalExpression":
+      return (
+        isTrustedCommandExpr(node["consequent"], constStrings, depth + 1) &&
+        isTrustedCommandExpr(node["alternate"], constStrings, depth + 1)
+      );
     case "TSAsExpression":
     case "TSNonNullExpression":
     case "ParenthesizedExpression":
@@ -264,7 +307,44 @@ function isTrustedCommandExpr(node: unknown, constStrings: ReadonlySet<string>, 
   }
 }
 
-function isUnsafeSqlArgument(arg: unknown, dynamicSqlVars: ReadonlySet<string>, requireSqlShape: boolean): boolean {
+/** SQL text assembled only from literals, constants, numbers and bind placeholders. */
+function isTrustedSqlExpr(
+  node: unknown,
+  constStrings: ReadonlySet<string>,
+  requestNames: ReadonlySet<string>,
+  depth = 0,
+): boolean {
+  if (!isAstNode(node) || depth > 20) return false;
+  if (isTrustedCommandExpr(node, constStrings)) return true;
+  switch (node.type) {
+    case "Identifier":
+      // `${TABLE}`, `${BY_RECENCY}`; and `${table}` / `${column}` helpers: identifiers cannot be bind parameters.
+      return /^(?:[A-Z][A-Z0-9_]{2,}|(?:table|column)(?:Name)?)$/.test(String(node["name"] ?? "")) && !requestNames.has(String(node["name"]));
+    case "TemplateLiteral":
+      return Array.isArray(node["expressions"]) && node["expressions"].every((e) => isTrustedSqlExpr(e, constStrings, requestNames, depth + 1));
+    case "BinaryExpression":
+      return (
+        node["operator"] === "+" &&
+        isTrustedSqlExpr(node["left"], constStrings, requestNames, depth + 1) &&
+        isTrustedSqlExpr(node["right"], constStrings, requestNames, depth + 1)
+      );
+    case "ConditionalExpression":
+      return (
+        isTrustedSqlExpr(node["consequent"], constStrings, requestNames, depth + 1) && isTrustedSqlExpr(node["alternate"], constStrings, requestNames, depth + 1)
+      );
+    default:
+      return false;
+  }
+}
+
+function isUnsafeSqlArgument(
+  arg: unknown,
+  dynamicSqlVars: ReadonlySet<string>,
+  constStrings: ReadonlySet<string>,
+  requestNames: ReadonlySet<string>,
+  requireSqlShape: boolean,
+): boolean {
+  if (isTrustedSqlExpr(arg, constStrings, requestNames)) return false;
   if (isInterpolatedTemplate(arg) || isDynamicStringConcat(arg)) {
     return !requireSqlShape || SQL_SHAPE_RE.test(staticSqlText(arg));
   }
@@ -398,7 +478,7 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
   const ast = file.getAst();
   if (!ast) return;
 
-  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars } =
+  const { childProcessNamespaces, execFunctions, sanitizedVars, dynamicSqlVars, constStrings, jsonVars, requestNames } =
     collectFileContext(ast);
   const htmlSafety: HtmlSafety = { sanitizedVars, constStrings, jsonVars };
 
@@ -430,7 +510,7 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
       // 1. SQL string interpolation sinks
       const rawSql = SQL_RAW_CALLEE_RE.test(callee);
       if (rawSql || SQL_AMBIGUOUS_CALLEE_RE.test(callee)) {
-        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, !rawSql)) {
+        if (isUnsafeSqlArgument(args[0], dynamicSqlVars, constStrings, requestNames, !rawSql)) {
           const loc = getNodeLoc(node);
           out.push(
             createFinding(vdApp005InjectionSinks, {
@@ -458,6 +538,8 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
               line: loc.line,
               ...(loc.column !== undefined ? { column: loc.column } : {}),
               snippet: lineSnippet(file, loc.line),
+              // No request reaches a developer script: worth tidying, not worth blocking a release.
+              ...(DEV_SCRIPT_PATH_RE.test(file.path) ? { severity: "low" as const } : {}),
               why: `Dynamic command string passed to "${callee}()" spawns a shell and risks command injection.`,
               remediation:
                 'Replace shell-based "exec"/"execSync" with "execFile"/"execFileSync" (or "spawn") passing a fixed binary and an argument array.',
@@ -472,7 +554,8 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
     if (
       (node.type === "ObjectProperty" || node.type === "Property") &&
       getPropertyKeyName(node) === "$where" &&
-      (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"]))
+      (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"])) &&
+      !isTrustedSqlExpr(node["value"], constStrings, requestNames)
     ) {
       const loc = getNodeLoc(node);
       out.push(

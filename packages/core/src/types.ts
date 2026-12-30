@@ -218,4 +218,6 @@ export interface ScanResult {
   readonly findings: readonly Finding[];
   readonly errors: readonly RuleError[];
   readonly contextRot?: ContextRotReport;
+  /** Source files that were too large to read, so were NOT scanned. Absent when there are none. */
+  readonly oversizedFiles?: readonly string[];
 }

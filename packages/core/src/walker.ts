@@ -10,6 +10,9 @@
  *   stays tracked whatever `.gitignore` says. Env files (`.env*`) are always
  *   walked, because a gitignored `.env` is exactly what secrets rules must
  *   check against `gitTrackedFiles`.
+ * - `untrusted` walks (third-party code under review) honour none of the
+ *   target's own ignore files and do read `dist/` and `build/`: otherwise a
+ *   malicious package could hide from the scan, or ship only built code.
  */
 
 import { execFileSync } from "node:child_process";
@@ -22,6 +25,8 @@ import { createLazyAstGetter } from "./parsers/js-ast.js";
 import type { ScannedFile, ScannerConfig } from "./types.js";
 
 export const MAX_FILE_BYTES = 1_048_576;
+/** Published packages often ship one large bundle, so third-party walks read bigger files. */
+export const MAX_UNTRUSTED_FILE_BYTES = 5 * 1_048_576;
 const BINARY_SNIFF_BYTES = 8192;
 const READ_CONCURRENCY = 32;
 const GIT_TIMEOUT_MS = 15_000;
@@ -39,9 +44,21 @@ export const ALWAYS_IGNORED: readonly string[] = Object.freeze([
   "**/yarn.lock",
 ]);
 
+const UNTRUSTED_IGNORED: readonly string[] = Object.freeze(
+  ALWAYS_IGNORED.filter((p) => p !== "**/dist/**" && p !== "**/build/**"),
+);
+const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|py)$/i;
+
+export interface WalkOptions {
+  /** The target is third-party code: ignore its own ignore files and read its build output. */
+  readonly untrusted?: boolean;
+}
+
 export interface WalkResult {
   files: ScannedFile[];
   gitTrackedFiles: Set<string>;
+  /** Source files too large to read. They were not scanned. */
+  oversizedFiles: string[];
 }
 
 function toPosix(path: string): string {
@@ -110,13 +127,22 @@ async function mapWithConcurrency<T, R>(
 }
 
 /** Reads one candidate file, or returns null if it is a symlink, too large, binary, or unreadable. */
-async function loadFile(rootDir: string, posixPath: string): Promise<ScannedFile | null> {
+async function loadFile(
+  rootDir: string,
+  posixPath: string,
+  maxBytes: number,
+  oversized: string[],
+): Promise<ScannedFile | null> {
   const absolute = join(rootDir, posixPath);
   try {
     const info = await lstat(absolute);
-    if (!info.isFile() || info.size > MAX_FILE_BYTES) return null;
+    if (!info.isFile()) return null;
+    if (info.size > maxBytes) {
+      if (CODE_FILE_RE.test(posixPath)) oversized.push(posixPath);
+      return null;
+    }
     const buffer = await readFile(absolute);
-    if (buffer.length > MAX_FILE_BYTES) return null;
+    if (buffer.length > maxBytes) return null;
     if (buffer.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return null;
     const content = buffer.toString("utf8").replace(/^\uFEFF/, "");
     return Object.freeze({
@@ -136,7 +162,12 @@ async function loadFile(rootDir: string, posixPath: string): Promise<ScannedFile
  * repeated scans of the same tree produce identical output.
  * Throws if `rootDir` is not an existing directory.
  */
-export async function walkWorkspace(rootDir: string, config: ScannerConfig): Promise<WalkResult> {
+export async function walkWorkspace(
+  rootDir: string,
+  config: ScannerConfig,
+  options: WalkOptions = {},
+): Promise<WalkResult> {
+  const untrusted = options.untrusted === true;
   const root = resolve(rootDir);
   const rootInfo = await stat(root);
   if (!rootInfo.isDirectory()) throw new Error(`Scan root is not a directory: ${root}`);
@@ -144,16 +175,16 @@ export async function walkWorkspace(rootDir: string, config: ScannerConfig): Pro
   const gitTrackedFiles = listGitTrackedFiles(root);
 
   const vetdockIgnore = ignore()
-    .add(await readOptionalText(join(root, ".vetdockignore")))
+    .add(untrusted ? "" : await readOptionalText(join(root, ".vetdockignore")))
     .add([...config.ignorePaths]);
-  const gitIgnore = ignore().add(await readOptionalText(join(root, ".gitignore")));
+  const gitIgnore = ignore().add(untrusted ? "" : await readOptionalText(join(root, ".gitignore")));
 
   const discovered = await glob("**/*", {
     cwd: root,
     dot: true,
     onlyFiles: true,
     followSymbolicLinks: false,
-    ignore: [...ALWAYS_IGNORED],
+    ignore: [...(untrusted ? UNTRUSTED_IGNORED : ALWAYS_IGNORED)],
     expandDirectories: false,
   });
 
@@ -163,7 +194,11 @@ export async function walkWorkspace(rootDir: string, config: ScannerConfig): Pro
     .filter((p) => gitTrackedFiles.has(p) || isEnvPath(p) || !safeIgnores(gitIgnore, p))
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) => loadFile(root, p));
+  const oversizedFiles: string[] = [];
+  const maxBytes = untrusted ? MAX_UNTRUSTED_FILE_BYTES : MAX_FILE_BYTES;
+  const loaded = await mapWithConcurrency(candidates, READ_CONCURRENCY, (p) =>
+    loadFile(root, p, maxBytes, oversizedFiles),
+  );
   const files = loaded.filter((file): file is ScannedFile => file !== null);
-  return { files, gitTrackedFiles };
+  return { files, gitTrackedFiles, oversizedFiles: oversizedFiles.sort() };
 }

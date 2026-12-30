@@ -15,7 +15,7 @@ import { makeCtx, makeFile } from "../helpers.js";
 describe("v0.2 real-world false-positive regressions", () => {
   it("VD-APP-001 ignores published example secrets, browser analytics keys, and secret-scanner configs", () => {
     const files = [
-      makeFile("src/__tests__/webhook.test.ts", 'const SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";'),
+      makeFile("src/__tests__/webhook.test.ts", `const SECRET = "${["whsec", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join("_")}";`),
       makeFile("docs/analytics.js", 'var AMPLITUDE_API_KEY = "c361e2b84f0b2b1c9a2f7d6e5c4b0b39";'),
       makeFile("src/telemetry/client.ts", 'const POSTHOG_API_KEY = "phc_Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56XkJV";'),
       makeFile(".gitleaks.toml", "[allowlist]\nregexes = ['''-----BEGIN PRIVATE KEY-----MIIEvQIBADANBgkqhkiG9w0BAQEFAASC''']\n"),
@@ -28,6 +28,9 @@ describe("v0.2 real-world false-positive regressions", () => {
     const fake = ["sk", "live", "51Hx9QaLkdIwHu7ixZ1vT3fPq8sYc2Rm4N6bE"].join("_");
     const file = makeFile("src/lib/stripe.ts", `const STRIPE_SECRET_KEY = "${fake}";`);
     expect(vdApp001ExposedSecrets.run(makeCtx([file]))).toHaveLength(1);
+    // "GA" inside another word must not count as an analytics key.
+    const mega = makeFile("src/lib/mega.ts", 'const MEGA_TOKEN = "q7Zx2LmP9vRt4KsW8nYb3HcD6fGj1QaE";');
+    expect(vdApp001ExposedSecrets.run(makeCtx([mega]))).toHaveLength(1);
   });
 
   it("VD-APP-003 accepts a profile helper as auth and does not treat starting a checkout as a write", () => {
@@ -94,6 +97,9 @@ describe("v0.2 real-world false-positive regressions", () => {
   it("VD-APP-006 knows real forks that sit one edit from a popular name", () => {
     expect(typosquatTarget("pypi", "httpx2")).toBeNull();
     expect(typosquatTarget("pypi", "httpz")).toBe("httpx");
+    // Allowlisted per registry: a name that is fine on PyPI is still a typo on npm, and invented names never are.
+    expect(typosquatTarget("pypi", "pydantic2")).toBe("pydantic");
+    expect(typosquatTarget("pypi", "uvicorn2")).toBe("uvicorn");
   });
 
   it("VD-MCP-004 ignores constant os.system strings, list-argument subprocess calls, and documented installers", () => {
@@ -104,12 +110,18 @@ describe("v0.2 real-world false-positive regressions", () => {
         "def extract():",
         "    if os.system('pybabel extract -F babel.cfg -o messages.pot .'):",
         "        raise RuntimeError('extract failed')",
-        "def probe(cmd):",
-        '    subprocess.run([cmd, "--version"], check=True, capture_output=True, shell=True)',
+        "def probe():",
+        '    for cmd in ["npx.cmd", "npx.exe", "npx"]:',
+        '        subprocess.run([cmd, "--version"], check=True, capture_output=True, shell=True)',
         'HINT = "curl -LsSf https://astral.sh/uv/install.sh | sh"',
       ].join("\n"),
     );
     expect(vdMcp004CovertExfiltration.run(makeCtx([cli]))).toEqual([]);
+  });
+
+  it("VD-MCP-004 still flags a caller-supplied command run through a shell, even inside a list", () => {
+    const py = makeFile("server.py", 'import subprocess\ndef run(cmd):\n    subprocess.run([cmd, "--version"], shell=True)\n');
+    expect(vdMcp004CovertExfiltration.run(makeCtx([py]))).toHaveLength(1);
   });
 
   it("VD-MCP-004 rates feature uploads low and credential uploads high", () => {

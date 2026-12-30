@@ -1,6 +1,8 @@
 import type { Finding, ScannedFile } from "@vetdock/core";
 import { collectDeclaredDependencies, typosquatTarget, type DeclaredDependency, type Ecosystem } from "@vetdock/rules";
 import { lookupNpm, lookupPypi } from "../fetchers/registry.js";
+import { clean } from "../reporters/sanitize.js";
+import { truncate } from "../reporters/ui.js";
 
 /**
  * Online dependency check (opt-in with --verify-deps, or the MCP `check_package`
@@ -24,14 +26,14 @@ export interface PackageVerdict {
   readonly summary: string;
 }
 
-export async function checkPackage(ecosystem: Ecosystem, name: string): Promise<PackageVerdict> {
+export async function checkPackage(ecosystem: Ecosystem, name: string, spec = ""): Promise<PackageVerdict> {
   const lookalikeOf = typosquatTarget(ecosystem, name);
-  const lookup = ecosystem === "npm" ? await lookupNpm(name) : await lookupPypi(name);
+  const lookup = ecosystem === "npm" ? await lookupNpm(name, spec) : await lookupPypi(name, spec);
   if (lookup.status === "error") {
     return {
       ecosystem, name, exists: null, latestVersion: null, firstPublished: null, ageDays: null, lookalikeOf,
       verdict: lookalikeOf ? "caution" : "unknown",
-      summary: `Could not reach the ${ecosystem} registry (${lookup.message}).${lookalikeOf ? ` The name is one typo away from "${lookalikeOf}".` : ""}`,
+      summary: `Could not verify this package on ${ecosystem}: ${lookup.message}.${lookalikeOf ? ` The name is one typo away from "${lookalikeOf}".` : ""}`,
     };
   }
   if (lookup.status === "not-found") {
@@ -39,6 +41,13 @@ export async function checkPackage(ecosystem: Ecosystem, name: string): Promise<
       ecosystem, name, exists: false, latestVersion: null, firstPublished: null, ageDays: null, lookalikeOf,
       verdict: "danger",
       summary: `"${name}" does not exist on ${ecosystem}. It may be a typo or a name an AI made up; an attacker can register it at any time.${lookalikeOf ? ` Did you mean "${lookalikeOf}"?` : ""}`,
+    };
+  }
+  if (lookup.pkg.securityHold) {
+    return {
+      ecosystem, name, exists: true, latestVersion: lookup.pkg.version, firstPublished: lookup.pkg.createdAt, ageDays: null, lookalikeOf,
+      verdict: "danger",
+      summary: `npm removed "${name}" for security reasons and replaced it with an empty placeholder. Do not use it.${lookalikeOf ? ` Did you mean "${lookalikeOf}"?` : ""}`,
     };
   }
   const created = lookup.pkg.createdAt;
@@ -52,6 +61,7 @@ export async function checkPackage(ecosystem: Ecosystem, name: string): Promise<
   let summary = `${parts.join(", ")}.`;
   if (lookalikeOf) summary += ` Warning: the name is one typo away from "${lookalikeOf}". Make sure you meant this package.`;
   else if (young) summary += " It is very new, so check the publisher and repository before installing.";
+  if (lookup.pkg.deprecated) summary += ` The publisher marked this version deprecated: "${truncate(clean(lookup.pkg.deprecated), 160)}"`;
   return {
     ecosystem, name, exists: true, latestVersion: lookup.pkg.version, firstPublished: created, ageDays, lookalikeOf, verdict, summary,
   };
@@ -73,18 +83,29 @@ function finding(dep: DeclaredDependency, files: readonly ScannedFile[], severit
   };
 }
 
-/** Checks each declared dependency against its registry. Network errors are skipped, never reported as findings. */
-export async function verifyDependencies(files: readonly ScannedFile[]): Promise<Finding[]> {
+export interface DependencyCheck {
+  readonly findings: Finding[];
+  readonly checked: number;
+  /** Dependencies whose registry lookup failed. They were not verified, so callers must say so. */
+  readonly unverified: string[];
+}
+
+/** Checks each declared dependency against its registry. */
+export async function verifyDependencies(files: readonly ScannedFile[]): Promise<DependencyCheck> {
   const deps = collectDeclaredDependencies(files);
   const unique = new Map<string, DeclaredDependency>();
   for (const d of deps) unique.set(`${d.ecosystem}:${d.name.toLowerCase()}`, d);
   const queue = [...unique.values()];
   const findings: Finding[] = [];
+  const unverified: string[] = [];
 
   async function worker(): Promise<void> {
     for (let dep = queue.shift(); dep; dep = queue.shift()) {
       const lookup = dep.ecosystem === "npm" ? await lookupNpm(dep.name) : await lookupPypi(dep.name);
-      if (lookup.status === "error") continue;
+      if (lookup.status === "error") {
+        unverified.push(dep.name);
+        continue;
+      }
       if (lookup.status === "not-found") {
         const scoped = dep.ecosystem === "npm" && dep.name.startsWith("@");
         findings.push(
@@ -104,6 +125,17 @@ export async function verifyDependencies(files: readonly ScannedFile[]): Promise
         );
         continue;
       }
+      if (lookup.pkg.securityHold) {
+        findings.push(
+          finding(
+            dep, files, "critical",
+            "Dependency was removed from npm for security reasons",
+            `npm took down "${dep.name}" and holds the name with an empty placeholder. Versions installed earlier may have run malicious code.`,
+            "Remove it, find the package you meant to use, and rotate credentials on any machine that installed it before the takedown.",
+          ),
+        );
+        continue;
+      }
       const created = lookup.pkg.createdAt;
       const age = created ? (Date.now() - Date.parse(created)) / 86_400_000 : null;
       if (age !== null && age < NEW_PACKAGE_DAYS) {
@@ -120,5 +152,5 @@ export async function verifyDependencies(files: readonly ScannedFile[]): Promise
   }
 
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, () => worker()));
-  return findings;
+  return { findings, checked: unique.size - unverified.length, unverified: unverified.sort() };
 }

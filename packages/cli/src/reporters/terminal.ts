@@ -1,13 +1,14 @@
-import { SEVERITIES, type Finding, type ScanResult, type Severity } from "@vetdock/core";
+import { SEVERITIES, SEVERITY_RANK, type Finding, type ScanResult, type Severity } from "@vetdock/core";
+import { cleanResult } from "./sanitize.js";
 import {
   colors,
   outputWidth,
   plural,
   rule,
   ruleLabel,
-  severityBadge,
+  scoreBar,
+  CHECK_NAMES,
   severityColor,
-  SEVERITY_MEANING,
   shellQuote,
   truncate,
   wrap,
@@ -25,6 +26,10 @@ export interface TerminalFormatOptions {
   readonly nextSteps?: ReadonlyArray<{ readonly text: string; readonly cmd?: string }>;
   /** Show every location with its own explanation and fix instead of the compact summary. */
   readonly verbose?: boolean;
+  /** Findings at or above this severity block the gate. Defaults to `high`. */
+  readonly failOn?: Severity;
+  /** Rule IDs that ran, to list the checks that found nothing. */
+  readonly checkedRules?: readonly string[];
   /** Override the wrap width (tests). */
   readonly width?: number;
 }
@@ -48,22 +53,22 @@ function countBySeverity(findings: readonly Finding[]): Record<Severity, number>
   return counts;
 }
 
-function verdict(result: ScanResult, counts: Record<Severity, number>, command: string): string {
+function verdict(result: ScanResult, blocking: readonly Finding[], command: string): string {
   const audit = command === "audit";
-  if (result.findings.length === 0) return audit ? "Your MCP setup looks clean." : "Ship it. No security issues found.";
+  if (result.filesScanned === 0) return "Nothing was scanned, so this result tells you nothing. Check the folder and your ignore settings.";
+  if (result.findings.length === 0) return audit ? "Your MCP setup looks clean." : command === "inspect" ? "No known red flags found." : "No problems found.";
   if (result.passed) {
-    return `${audit ? "No serious problems." : "Good to ship."} ${plural(result.findings.length, "lower-risk issue")} worth a look when you have time.`;
+    return `${audit ? "No serious problems." : "Nothing blocking."} ${plural(result.findings.length, "lower-risk issue")} worth a look when you have time.`;
   }
-  const blocking = [
-    counts.critical > 0 ? `${counts.critical} critical` : "",
-    counts.high > 0 ? `${counts.high} high` : "",
-  ].filter(Boolean);
-  const what = blocking.length > 0 ? `${blocking.join(" and ")} ${counts.critical + counts.high === 1 ? "issue" : "issues"}` : "the issues below";
-  return audit ? `Fix ${what} before your agents use these servers again.` : `Don't ship yet. Fix ${what} first.`;
+  const counts = countBySeverity(blocking);
+  const parts = SEVERITIES.filter((s) => counts[s] > 0).map((s) => `${counts[s]} ${s}`);
+  const what = `${parts.join(" and ")} ${blocking.length === 1 ? "issue" : "issues"} in ${plural(new Set(blocking.map((f) => f.file)).size, "file")}`;
+  if (audit) return `Fix ${what} before your agents use these servers again.`;
+  return command === "inspect" ? `Don't install this yet. Review ${what} first.` : `Don't ship yet. Fix ${what} first.`;
 }
 
-const COMPACT_LOCATIONS = 5;
-const BY_TITLE_RULES: ReadonlySet<string> = new Set(["VD-MCP-006", "VD-MCP-007"]);
+const COMPACT_LOCATIONS = 4;
+const BY_TITLE_RULES: ReadonlySet<string> = new Set(["VD-MCP-007", "VD-MCP-008"]);
 
 function locationOf(f: Finding): string {
   return `${f.file}:${f.line}${f.column ? `:${f.column}` : ""}`;
@@ -90,14 +95,17 @@ function groupByRule(findings: readonly Finding[]): RuleGroup[] {
   return [...groups.values()];
 }
 
-export function formatTerminalReport(result: ScanResult, options: TerminalFormatOptions = {}): string {
+export function formatTerminalReport(raw: ScanResult, options: TerminalFormatOptions = {}): string {
   const c = colors(options.color);
-  if (options.quiet) return scorecard(c, result, options.command);
+  if (options.quiet) return scorecard(c, raw, options.command);
+  const result = cleanResult(raw);
 
   const width = options.width ?? outputWidth();
   const counts = countBySeverity(result.findings);
   const command = options.command ?? "scan";
   const target = shellQuote(result.target || ".");
+  const threshold = SEVERITY_RANK[options.failOn ?? "high"];
+  const isBlocking = (f: Finding): boolean => SEVERITY_RANK[f.severity] >= threshold;
   const lines: string[] = [];
 
   // ── Header ────────────────────────────────────────────────────────────────
@@ -106,8 +114,8 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
     lines.push(`  ${c.bold(c.green("▌"))} ${c.bold("VetDock")} ${c.dim(`v${result.version}`)}  ${c.dim("·")}  ${command} ${c.cyan(truncate(result.target, width - 30))}`);
     lines.push("");
   }
-  lines.push(`  ${scorecard(c, result, command)}`);
-  lines.push(...wrap(verdict(result, counts, command), width, `  ${c.bold(result.passed ? c.green("✓") : c.red("✗"))} `, "    "));
+  lines.push(`  ${scorecard(c, result, command)}  ${gradeColor(c, result.grade)(scoreBar(result.score))}`);
+  lines.push(...wrap(verdict(result, result.findings.filter(isBlocking), command), width, `  ${c.bold(result.filesScanned === 0 ? c.yellow("!") : result.passed ? c.green("✓") : c.red("✗"))} `, "    "));
   lines.push("");
 
   const sevParts = SEVERITIES.filter((s) => s !== "info" || counts.info > 0).map((s) => {
@@ -118,7 +126,7 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
   });
   lines.push(`  ${sevParts.join("   ")}`);
   lines.push(
-    `  ${c.dim(`${plural(result.filesScanned, "file")} scanned in ${result.durationMs} ms · mode ${result.mode} · 100% local, nothing executed`)}`,
+    `  ${c.dim(`${plural(result.filesScanned, "file")} scanned in ${result.durationMs} ms · nothing was installed or run`)}`,
   );
 
   if (result.contextRot && result.contextRot.serverCount > 0) {
@@ -129,57 +137,93 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
     );
   }
 
-  // ── Findings, grouped by severity then by problem ─────────────────────────
+  // ── Findings: blocking ones in detail, the rest condensed ─────────────────
   let index = 0;
-  for (const sev of SEVERITIES) {
-    const group = result.findings.filter((f) => f.severity === sev);
-    if (group.length === 0) continue;
-    lines.push("");
-    lines.push(`  ${severityBadge(c, sev)} ${c.dim(`${group.length} · ${SEVERITY_MEANING[sev]}`)}`);
+  const heading = (text: string, note: string): void => {
+    lines.push("", `  ${c.bold(text)}  ${c.dim(note)}`);
+  };
+  const title = (g: RuleGroup, sev: Severity): { head: string; plain: string } => {
+    index += 1;
+    const label = BY_TITLE_RULES.has(g.ruleId) ? { name: g.title, plain: "" } : ruleLabel(g.ruleId, g.title);
+    const places = g.findings.length > 1 ? ` · ${g.findings.length} places` : "";
+    return {
+      head: `  ${c.bold(String(index).padStart(2))}  ${c.bold(label.name)}  ${severityColor(c, sev)(sev)}${c.dim(`${places} · ${g.ruleId}`)}`,
+      plain: label.plain,
+    };
+  };
+  const groups = SEVERITIES.flatMap((sev) =>
+    groupByRule(result.findings.filter((f) => f.severity === sev)).map((group) => ({ sev, group })),
+  );
+  const blockingGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] >= threshold);
+  const otherGroups = groups.filter(({ sev }) => SEVERITY_RANK[sev] < threshold);
 
-    for (const g of groupByRule(group)) {
-      index += 1;
-      const base = ruleLabel(g.ruleId, g.title);
-      const label = BY_TITLE_RULES.has(g.ruleId) ? { name: g.title, plain: "" } : base;
-      const where = g.findings.length > 1 ? c.dim(`${g.findings.length} places`) : "";
-      lines.push("");
-      lines.push(`  ${c.bold(`${index}.`)} ${c.bold(label.name)}  ${c.dim(g.ruleId)}${where ? `  ${where}` : ""}`);
-      if (label.plain) lines.push(...wrap(label.plain, width, "     ", "     ").map((l) => c.dim(l)));
-
+  const detailed = ({ sev, group: g }: (typeof groups)[number]): void => {
+    const { head, plain } = title(g, sev);
+    const bar = `   ${severityColor(c, sev)("│")}  `;
+    lines.push("", head);
+    if (plain) lines.push(...wrap(plain, width, bar));
+    const sharedFix = g.findings.every((f) => f.remediation === g.findings[0]?.remediation);
+    const shown = options.verbose ? g.findings : g.findings.slice(0, COMPACT_LOCATIONS);
+    const locWidth = Math.min(44, Math.max(...shown.map((f) => locationOf(f).length)));
+    for (const f of shown) {
+      const loc = locationOf(f);
+      const room = width - 10 - Math.max(locWidth, loc.length);
+      const snippet = f.snippet && room > 12 ? `  ${c.dim(truncate(f.snippet.trim(), room))}` : "";
+      lines.push(`${bar}${c.cyan(loc.padEnd(locWidth))}${snippet}`);
       if (options.verbose) {
-        const sharedFix = g.findings.every((f) => f.remediation === g.findings[0]?.remediation);
-        for (const f of g.findings) {
-          lines.push(`     ${c.cyan("→")} ${c.cyan(locationOf(f))}`);
-          if (f.snippet) lines.push(`       ${c.dim(truncate(f.snippet.trim(), width - 9))}`);
-          lines.push(...wrap(f.why, width, "       ", "       "));
-          if (!sharedFix) lines.push(...wrap(f.remediation, width, `       ${c.green("Fix:")} `, "            "));
-        }
-        if (sharedFix && g.findings[0]) {
-          lines.push(...wrap(g.findings[0].remediation, width, `     ${c.green(c.bold("Fix:"))} `, "          "));
-        }
-        continue;
-      }
-
-      const shown = g.findings.slice(0, COMPACT_LOCATIONS);
-      const locWidth = Math.min(44, Math.max(...shown.map((f) => locationOf(f).length)));
-      for (const f of shown) {
-        const loc = locationOf(f);
-        const room = width - 9 - Math.max(locWidth, loc.length);
-        const snippet = f.snippet && room > 12 ? `  ${c.dim(truncate(f.snippet.trim(), room))}` : "";
-        lines.push(`     ${c.cyan("→")} ${c.cyan(loc.padEnd(locWidth))}${snippet}`);
-      }
-      if (g.findings.length > shown.length) {
-        lines.push(c.dim(`       + ${g.findings.length - shown.length} more (run with --verbose to list them all)`));
-      }
-      if (g.findings.length === 1 && g.findings[0]) {
-        lines.push(...wrap(g.findings[0].why, width, "       ", "       ").map((l) => c.dim(l)));
-      }
-      if (g.findings[0]) {
-        const distinct = new Set(g.findings.map((f) => f.remediation)).size > 1;
-        lines.push(...wrap(g.findings[0].remediation, width, `     ${c.green(c.bold("Fix:"))} `, "          "));
-        if (distinct) lines.push(c.dim("          (each location needs its own fix: add --verbose to see them)"));
+        lines.push(...wrap(f.why, width, `${bar}  `));
+        if (!sharedFix) lines.push(...wrap(f.remediation, width, `${bar}  ${c.green("Fix:")} `, `${bar}       `));
       }
     }
+    const more = g.findings.length - shown.length;
+    if (more > 0) lines.push(`${bar}${c.dim(`+ ${more} more`)}`);
+    const first = g.findings[0];
+    if (!first) return;
+    if (!options.verbose && g.findings.length === 1) lines.push(...wrap(first.why, width, bar));
+    if (!options.verbose || sharedFix) {
+      lines.push(...wrap(first.remediation, width, `${bar}${c.green(c.bold("Fix:"))} `, `${bar}     `));
+    }
+    if (!options.verbose && !sharedFix) lines.push(`${bar}${c.dim("Other places need a different fix: add --verbose to see each one.")}`);
+  };
+
+  if (blockingGroups.length > 0) {
+    heading(command === "audit" ? "FIX NOW" : command === "inspect" ? "RED FLAGS" : "FIX BEFORE YOU SHIP", "these block the gate");
+    blockingGroups.forEach(detailed);
+  }
+  if (otherGroups.length > 0) {
+    heading("WORTH A LOOK", "these don't block");
+    for (const entry of otherGroups) {
+      if (options.verbose) {
+        detailed(entry);
+        continue;
+      }
+      const { sev, group: g } = entry;
+      const first = g.findings[0];
+      if (!first) continue;
+      lines.push("", title(g, sev).head);
+      const more = g.findings.length > 1 ? c.dim(` + ${g.findings.length - 1} more`) : "";
+      lines.push(`      ${c.cyan(truncate(locationOf(first), width - 20))}${more}`);
+      lines.push(...wrap(first.remediation, width, `      ${c.green("Fix:")} `, "           ").slice(0, 2));
+    }
+  }
+
+  // ── What came back clean, and what was not covered ────────────────────────
+  const hit = new Set(result.findings.map((f) => f.ruleId));
+  const cleanRules = result.filesScanned > 0 ? (options.checkedRules ?? []).filter((id) => !hit.has(id) && CHECK_NAMES[id]) : [];
+  if (cleanRules.length > 0) {
+    lines.push("");
+    lines.push(...wrap(`Checked, nothing found: ${cleanRules.map((id) => CHECK_NAMES[id]).join(", ")}.`, width, `  ${c.green("✓")} `, "    "));
+  }
+  if (result.oversizedFiles && result.oversizedFiles.length > 0) {
+    lines.push("");
+    lines.push(
+      ...wrap(
+        `Not scanned, too large: ${result.oversizedFiles.slice(0, 3).join(", ")}${result.oversizedFiles.length > 3 ? ` and ${result.oversizedFiles.length - 3} more` : ""}.`,
+        width,
+        `  ${c.yellow("!")} `,
+        "    ",
+      ),
+    );
   }
 
   if (result.errors.length > 0) {
@@ -191,17 +235,14 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
   // ── Next steps ────────────────────────────────────────────────────────────
   lines.push("");
   lines.push(`  ${rule(c, width - 2, c.bold("Next steps"))}`);
-  if (result.findings.length > 0 && !options.verbose) {
-    lines.push(c.dim(`  Full detail for every location: add --verbose · machine-readable: --json, --sarif <file>`));
-    lines.push("");
-  }
   const steps =
     options.nextSteps ??
     (result.findings.length > 0
       ? [
-          { text: "Get a fix checklist to paste into Claude Code, Cursor, or Codex:", cmd: `npx vetdock ${command} ${target} --fix-prompt` },
-          { text: "Re-run to confirm the fixes:", cmd: `npx vetdock ${command} ${target}` },
-          { text: "Gate every pull request (adds a config, then use the VetDock GitHub Action):", cmd: "npx vetdock init" },
+          { text: command === "inspect" ? "Get the findings as a checklist (to send to the maintainer or your AI agent):" : "Get a fix checklist to paste into Claude Code, Cursor, or Codex:", cmd: `npx vetdock ${command} ${target} --fix-prompt` },
+          ...(command === "inspect"
+            ? [{ text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" }]
+            : [{ text: "Re-run to confirm the fixes:", cmd: `npx vetdock ${command} ${target}` }]),
         ]
       : [
           { text: "Check the MCP servers already installed on this machine:", cmd: "npx vetdock audit" },
@@ -209,8 +250,9 @@ export function formatTerminalReport(result: ScanResult, options: TerminalFormat
         ]);
   steps.forEach((step, n) => {
     lines.push(`  ${c.bold(`${n + 1}.`)} ${step.text}`);
-    if (step.cmd) lines.push(`       ${c.bold(c.green(step.cmd))}`);
+    if (step.cmd) lines.push(`     ${c.bold(c.green(step.cmd))}`);
   });
+  if (result.findings.length > 0 && !options.verbose) lines.push("", c.dim("  More detail: --verbose · For tools: --json, --sarif <file>"));
   lines.push("");
   return lines.join("\n");
 }

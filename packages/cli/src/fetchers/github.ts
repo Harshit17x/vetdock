@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { CliUsageError } from "../config.js";
+import { readBodyCapped } from "./download.js";
 import { downloadTarball, lookupNpm, lookupPypi, parsePackageTarget } from "./registry.js";
 
 const GITHUB_URL_RE =
@@ -11,7 +12,7 @@ const GITHUB_URL_RE =
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES = 100 * 1024 * 1024;
 const MAX_EXTRACTED_FILES = 10_000;
-const FETCH_TIMEOUT_MS = 30_000;
+const FETCH_TIMEOUT_MS = 120_000;
 
 export interface ParsedGitHubTarget {
   readonly owner: string;
@@ -199,7 +200,7 @@ async function tryFetchGitHubArchive(parsed: ParsedGitHubTarget): Promise<Buffer
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (fallback.status === 404) return null;
-    if (fallback.ok) return readCapped(fallback);
+    if (fallback.ok) return readBodyCapped(fallback, MAX_DOWNLOAD_BYTES, "GitHub archive");
   }
   if (!response.ok) {
     throw new CliUsageError(
@@ -207,23 +208,7 @@ async function tryFetchGitHubArchive(parsed: ParsedGitHubTarget): Promise<Buffer
     );
   }
 
-  return readCapped(response);
-}
-
-async function readCapped(response: Response): Promise<Buffer> {
-  const contentLengthHeader = response.headers.get("content-length");
-  if (contentLengthHeader) {
-    const contentLength = Number(contentLengthHeader);
-    if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOAD_BYTES) {
-      throw new CliUsageError(`GitHub archive exceeds maximum allowed size (${MAX_DOWNLOAD_BYTES} bytes).`);
-    }
-  }
-
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_DOWNLOAD_BYTES) {
-    throw new CliUsageError(`GitHub archive exceeds maximum allowed size (${MAX_DOWNLOAD_BYTES} bytes).`);
-  }
-  return bytes;
+  return readBodyCapped(response, MAX_DOWNLOAD_BYTES, "GitHub archive");
 }
 
 export async function resolveInspectTarget(target: string): Promise<ResolvedInspectTarget> {

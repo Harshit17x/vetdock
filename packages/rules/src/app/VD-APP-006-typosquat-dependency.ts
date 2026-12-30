@@ -44,7 +44,7 @@ function collapseSeparators(name: string): string {
 /** Returns the popular package `name` imitates, or null when it does not look like a typo of one. */
 export function typosquatTarget(ecosystem: Ecosystem, rawName: string): string | null {
   const name = ecosystem === "pypi" ? normalizePypiName(rawName) : rawName.toLowerCase();
-  if (POPULAR_SETS[ecosystem].has(name) || KNOWN_NEIGHBORS.has(name)) return null;
+  if (POPULAR_SETS[ecosystem].has(name) || KNOWN_NEIGHBORS[ecosystem].has(name)) return null;
   // Short names collide with real packages too often to call anything a typo.
   const bare = name.replace(/^@[^/]+\//, "");
   if (bare.length < 5) return null;

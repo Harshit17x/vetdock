@@ -27,7 +27,7 @@ const INTERPOLATION_RE = /\$\{|\$\(|\{\{|#\{/;
 /** Publishable client keys: Supabase `sb_publishable_…`, Stripe `pk_live_…` / `pk_test_…`. */
 const PUBLISHABLE_KEY_VALUE_RE = /^(?:sb_publishable_|pk_(?:live|test)_|phc_)/;
 /** Browser analytics keys are public by design (they ship in every page view). */
-const ANALYTICS_KEY_NAME_RE = /(?:AMPLITUDE|POSTHOG|SEGMENT|MIXPANEL|HEAP|PLAUSIBLE|FATHOM|GA|GTM|HOTJAR|LOGROCKET|DATADOG_?RUM|RUDDERSTACK)_?(?:API_?KEY|WRITE_?KEY|TOKEN|PROJECT_?KEY|CLIENT_?TOKEN|ID)$/i;
+const ANALYTICS_KEY_NAME_RE = /(?:^|_)(?:AMPLITUDE|SEGMENT|MIXPANEL|HEAP|LOGROCKET|DATADOG_?RUM|RUDDERSTACK)_?(?:(?:PUBLIC_?)?API_?KEY|WRITE_?KEY|PROJECT_?(?:API_?)?KEY|PROJECT_?TOKEN|CLIENT_?TOKEN|TOKEN)$/i;
 /** Secret scanners' own configs (allowlists, baselines) contain key patterns on purpose. */
 const SECRET_SCANNER_CONFIG_RE = /(?:^|\/)(?:\.?gitleaks(?:\.toml|rc)?|\.secrets\.baseline|\.trufflehog\.ya?ml|trufflehog\.ya?ml|\.secretlintrc(?:\.json)?|\.talismanrc|detect-secrets\.ya?ml)$/i;
 /** Native Firebase config files ship their `AIza…` key inside the app binary by design. */
@@ -97,7 +97,7 @@ function basenameOf(path: string): string {
  * countless test suites and grant access to nothing.
  */
 const DOCUMENTED_EXAMPLE_SECRETS: ReadonlySet<string> = new Set([
-  "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", // Standard Webhooks specification example
+  ["whsec", "MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"].join("_"), // Standard Webhooks specification example
   "AKIAIOSFODNN7EXAMPLE", // AWS docs
   "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", // AWS docs
   ["sk", "test", "4eC39HqLyjWDarjtT1zdp7dc"].join("_"), // Stripe docs (split so secret scanners skip this file)
@@ -111,7 +111,10 @@ function isPlaceholder(value: string): boolean {
   if (ENV_REF_RE.test(trimmed) || INTERPOLATION_RE.test(trimmed)) return true;
   if (PLACEHOLDER_VALUE_RE.test(trimmed)) return true;
   if (REPEATED_CHAR_RE.test(trimmed)) return true;
-  return hasSequentialRun(trimmed, 6);
+  // `sk_live_must_not_leak`: words where a real key has random characters.
+  if (/^[a-z]{2}_live_[a-z]+(?:_[a-z]+)+$/.test(trimmed)) return true;
+  // `abc123def456ghi789…`: the alphabet typed in chunks.
+  return hasSequentialRun(trimmed, 6) || hasSequentialRun(trimmed.replace(/[^A-Za-z]/g, ""), 9);
 }
 
 /**
@@ -201,6 +204,9 @@ function isHighEntropySecret(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length < MIN_ENTROPY_LEN) return false;
   if (/\s/.test(trimmed)) return false;
+  if (/(?![A-Za-z])\p{L}/u.test(trimmed)) return false; // translated UI text: credentials are ASCII
+  if (/^0x[0-9a-f]{40}$/i.test(trimmed)) return false; // public blockchain address (private keys have 64 digits)
+  if (/[A-Za-z_]\([^)]*[.,`][^)]*\)/.test(trimmed)) return false; // an expression: `sum(a.b,c)`
   if (isPlaceholder(trimmed)) return false;
   if (UUID_RE.test(trimmed) || URL_WITHOUT_CREDS_RE.test(trimmed) || FILE_PATH_RE.test(trimmed)) return false;
   if (LOCAL_DEV_HOST_RE.test(trimmed)) return false;

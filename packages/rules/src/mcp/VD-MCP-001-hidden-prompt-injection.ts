@@ -148,6 +148,15 @@ function commentRanges(file: ScannedFile): Map<number, Array<[number, number]>> 
 }
 
 /**
+ * A quoted set of different invisible characters (`map(ord, "<ZWSP><ZWNJ><ZWJ>")`) is code that strips them.
+ * A hidden message needs repeated characters, or text around them.
+ */
+function isInvisibleCharSet(chars: readonly string[], start: number, end: number): boolean {
+  const run = chars.slice(start, end);
+  return run.length <= 6 && new Set(run).size === run.length && /["'`]/.test(chars[start - 1] ?? "") && chars[end] === chars[start - 1];
+}
+
+/**
  * Real code uses lone zero-width characters on purpose: a BOM literal in a test
  * or `.replace(/\uFEFF/g, "")`, or a zero-width space that stops a `*` + `/`
  * pair inside a block comment from closing it. A lone U+FEFF never counts, and
@@ -172,8 +181,14 @@ function scanUnicodeControls(file: ScannedFile, out: Finding[]): void {
     const inComment = (col: number): boolean =>
       lineComments.some(([from, to]) => col >= from && col < to) || (pyCommentAt !== -1 && col > pyCommentAt);
 
-    const closeRun = (): void => {
-      if (zwRun >= 2 || (zwRun === 1 && zwRunHasNonBom && !zwRunInComment)) foundBidiOrZw = true;
+    const isCode = isPython || file.tags.has("js-ts");
+    const isTest = isTestOrFixturePath(file.path);
+    let zwRunStart = 0;
+
+    const closeRun = (end: number): void => {
+      if (zwRun > 0 && isCode && isInvisibleCharSet(chars, zwRunStart, end)) zwRun = 0;
+      // One stray character in a test string is a normalisation test; it is too short to hide anything.
+      if (zwRun >= 2 || (zwRun === 1 && zwRunHasNonBom && !zwRunInComment && !(isTest && isCode))) foundBidiOrZw = true;
       zwRun = 0;
       zwRunHasNonBom = false;
       zwRunInComment = false;
@@ -186,7 +201,7 @@ function scanUnicodeControls(file: ScannedFile, out: Finding[]): void {
 
       const flagEnd = emojiTagSequenceEnd(chars, j);
       if (flagEnd !== -1) {
-        closeRun();
+        closeRun(j);
         j = flagEnd;
         continue;
       }
@@ -194,17 +209,20 @@ function scanUnicodeControls(file: ScannedFile, out: Finding[]): void {
       if (isZeroWidth(cp) && !isEmojiZwj(chars, j, cp) && !isScriptJoiner(chars, j, cp)) {
         zwRun += 1;
         if (cp !== 0xfeff) zwRunHasNonBom = true;
-        if (zwRun === 1) zwRunInComment = inComment(utf16Col);
+        if (zwRun === 1) {
+          zwRunInComment = inComment(utf16Col);
+          zwRunStart = j;
+        }
         continue;
       }
-      closeRun();
+      closeRun(j);
       if (isUnicodeTagChar(cp)) {
         foundTag = true;
       } else if (isBidiControl(cp)) {
         foundBidiOrZw = true;
       }
     }
-    closeRun();
+    closeRun(chars.length);
 
     const line = i + 1;
     if (foundTag) {

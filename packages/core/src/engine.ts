@@ -44,6 +44,8 @@ export interface RunScanOptions {
   readonly config?: Partial<ScannerConfig>;
   /** Shown as `ScanResult.target`, e.g. the URL given to `inspect`. Defaults to `rootDir`. */
   readonly target?: string;
+  /** Third-party code under review: its own ignore files are not honoured and build output is scanned. */
+  readonly untrusted?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +212,9 @@ export async function runScan(options: RunScanOptions): Promise<ScanResult> {
     throw new TypeError(`mode must be one of ${SCAN_MODES.join(", ")}; got ${String(mode)}`);
   }
   const config = resolveConfig(options.config);
-  const { files, gitTrackedFiles } = await walkWorkspace(options.rootDir, config);
+  const { files, gitTrackedFiles, oversizedFiles } = await walkWorkspace(options.rootDir, config, {
+    untrusted: options.untrusted === true,
+  });
 
   const presentTags = new Set<FileTag>();
   for (const file of files) for (const tag of file.tags) presentTags.add(tag);
@@ -258,5 +262,6 @@ export async function runScan(options: RunScanOptions): Promise<ScanResult> {
     passed,
     findings,
     errors,
+    ...(oversizedFiles.length > 0 ? { oversizedFiles } : {}),
   };
 }

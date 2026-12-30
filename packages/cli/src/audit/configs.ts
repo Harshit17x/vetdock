@@ -15,6 +15,8 @@ export interface McpConfigLocation {
 
 export interface McpServerEntry {
   readonly name: string;
+  /** Full project path for per-project servers in `~/.claude.json` (two projects can share a folder name). */
+  readonly project?: string;
   readonly client: string;
   readonly configPath: string;
   readonly scope: "user" | "project";
@@ -111,10 +113,11 @@ function toEntries(
   block: unknown,
   location: McpConfigLocation,
   lines: readonly string[],
-  namePrefix = "",
+  project = "",
 ): McpServerEntry[] {
   const rec = asRecord(block);
   if (!rec) return [];
+  const namePrefix = project ? `${project.split(/[\\/]/).filter(Boolean).at(-1) ?? project}/` : "";
   const out: McpServerEntry[] = [];
   for (const [name, raw] of Object.entries(rec)) {
     const outer = asRecord(raw);
@@ -136,7 +139,8 @@ function toEntries(
     if (!command && !url) continue;
     const args = Array.isArray(server["args"]) ? server["args"].filter((a): a is string => typeof a === "string") : [];
     out.push({
-      name: namePrefix ? `${namePrefix}${name}` : name,
+      name: `${namePrefix}${name}`,
+      ...(project ? { project } : {}),
       client: location.client,
       configPath: location.path,
       scope: location.scope,
@@ -212,8 +216,7 @@ export function parseConfigText(text: string, location: McpConfigLocation): McpS
     for (const [projectPath, value] of Object.entries(projects)) {
       const proj = asRecord(value);
       if (!proj) continue;
-      const short = projectPath.split(/[\\/]/).filter(Boolean).at(-1) ?? projectPath;
-      entries.push(...toEntries(proj["mcpServers"], location, lines, `${short}/`));
+      entries.push(...toEntries(proj["mcpServers"], location, lines, projectPath));
     }
   }
   return entries;
@@ -234,10 +237,11 @@ export async function readConfig(location: McpConfigLocation): Promise<ParsedCon
 }
 
 export async function discoverConfigs(extraPaths: readonly string[] = []): Promise<ParsedConfig[]> {
-  const locations = [
-    ...knownConfigLocations(),
-    ...extraPaths.map((p): McpConfigLocation => ({ client: "Custom", path: resolve(p), scope: "project" })),
-  ];
+  // Naming a file means "audit this one", not "this one as well as everything on the machine".
+  const locations: McpConfigLocation[] =
+    extraPaths.length > 0
+      ? extraPaths.map((p) => ({ client: "Custom", path: resolve(p), scope: "project" }))
+      : knownConfigLocations();
   const explicit = new Set(extraPaths.map((p) => resolve(p)));
   const seen = new Set<string>();
   const results: ParsedConfig[] = [];
@@ -251,5 +255,5 @@ export async function discoverConfigs(extraPaths: readonly string[] = []): Promi
 }
 
 export function displayPath(path: string, home = homedir()): string {
-  return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+  return path === home || path.startsWith(`${home}/`) || path.startsWith(`${home}\\`) ? `~${path.slice(home.length)}` : path;
 }

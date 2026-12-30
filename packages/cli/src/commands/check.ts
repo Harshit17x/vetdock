@@ -1,7 +1,7 @@
 import { CliUsageError } from "../config.js";
 import { checkPackage } from "../deps/verify.js";
 import { parsePackageTarget } from "../fetchers/registry.js";
-import { colors } from "../reporters/ui.js";
+import { colors, outputWidth, wrap } from "../reporters/ui.js";
 import type { CliIo } from "./scan.js";
 
 /** `vetdock check express`, `vetdock check pypi:requests`, `vetdock check npm:@scope/pkg`. */
@@ -14,7 +14,7 @@ export async function runCheckCommand(
   const parsed = parsePackageTarget(target) ?? parsePackageTarget(`npm:${target.trim()}`);
   if (!parsed) throw new CliUsageError(`Not a package name: "${target}"`);
 
-  const verdict = await checkPackage(parsed.ecosystem, parsed.name);
+  const verdict = await checkPackage(parsed.ecosystem, parsed.name, parsed.spec);
   if (options.json) {
     io.stdout(JSON.stringify(verdict, null, 2));
   } else {
@@ -27,7 +27,8 @@ export async function runCheckCommand(
           : verdict.verdict === "danger"
             ? c.bgRed(c.white(c.bold(" DO NOT INSTALL ")))
             : c.inverse(" UNKNOWN ");
-    io.stdout(["", `  ${badge}  ${c.bold(`${parsed.ecosystem}:${parsed.name}`)}`, `  ${verdict.summary}`, ""].join("\n"));
+    io.stdout(["", `  ${badge}  ${c.bold(`${parsed.ecosystem}:${parsed.name}`)}`, ...wrap(verdict.summary, outputWidth(), "  ", "  "), ""].join("\n"));
   }
-  return verdict.verdict === "danger" ? 1 : 0;
+  // 2 when the lookup failed: a script must not read "could not check" as "safe".
+  return verdict.verdict === "danger" ? 1 : verdict.verdict === "unknown" ? 2 : 0;
 }

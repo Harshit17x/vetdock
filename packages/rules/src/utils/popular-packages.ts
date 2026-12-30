@@ -42,22 +42,11 @@ export const POPULAR_PYPI: readonly string[] = [
 ];
 
 /**
- * Real packages that sit one edit away from a popular name. They are
- * legitimate in their own right and must never be reported as typos.
+ * Real packages that sit one edit away from a popular name, per ecosystem.
+ * Every entry silences the typosquat check for that name, so add one only after
+ * confirming on that registry that the package exists and is a known project.
  */
-export const KNOWN_NEIGHBORS: ReadonlySet<string> = new Set([
-  "preact", "openapi", "expresso", "color", "colors", "request", "requests", "mocha", "mochas",
-  "chai", "nodemon", "vue", "vuex", "redux", "pg", "pino", "ws", "jose", "joi", "yup", "swr", "nx",
-  "d3", "qs", "tsx", "tsup", "esbuild", "rollup", "moment", "momentjs", "async", "react-native",
-  "next", "nuxt", "hono", "koa", "zod", "glob", "globby", "chalk", "debug", "uuid", "sass", "less",
-  "typer", "click", "rich", "toml", "tomli", "attrs", "attr", "six", "mcp", "httpx", "httpie",
-  "django", "flask", "pandas", "numpy", "scipy", "torch", "keras", "black", "isort", "ruff", "mypy",
-  "pytest", "redis", "redis-py", "docker", "boto", "boto3", "botocore", "jinja2", "jinja", "lxml",
-  "spacy", "nltk", "tqdm", "pillow", "pyyaml", "yaml", "dotenv", "react", "react-dom", "lodash",
-  "underscore", "axios", "pydantic", "sqlmodel", "playwright", "selenium", "stripe", "openai",
-  "argon2", "bcrypt", "bcryptjs", "jsonwebtoken", "uvicorn", "gunicorn", "celery", "flower",
-  "pymysql", "mysql", "mysql2", "web3", "ethers", "immer", "ramda", "rxjs", "three", "sharp",
-  "multer", "cheerio", "jsdom", "rimraf", "semver", "minimist", "husky", "turbo", "lerna",
-  // Real forks / successors one edit away from a popular name.
-  "httpx2", "pydantic2", "redis2", "pg-native", "uvicorn2", "grequests", "treq", "aiohttp", "urllib3",
-]);
+export const KNOWN_NEIGHBORS: Readonly<Record<"npm" | "pypi", ReadonlySet<string>>> = {
+  npm: new Set(["preact", "openapi", "color", "colors", "request", "vuex", "globby", "bcryptjs", "mysql", "tsup"]),
+  pypi: new Set(["httpx2", "grequests", "tomli", "boto", "attr", "httpie", "flower", "treq"]),
+};
