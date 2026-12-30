@@ -7,8 +7,8 @@ import { walkWorkspace, DEFAULT_CONFIG } from "@vetdock/core";
 const CANARY_DIR = fileURLToPath(new URL("../../../examples/vulnerable-vibe-app", import.meta.url));
 
 describe("BUILTIN_RULES full canary integration against examples/vulnerable-vibe-app", () => {
-  it("fires all 10 built-in rules cleanly with grade F, zero rule errors, and redacted secrets", async () => {
-    expect(BUILTIN_RULES).toHaveLength(10);
+  it("fires all 13 built-in rules cleanly with grade F, zero rule errors, and redacted secrets", async () => {
+    expect(BUILTIN_RULES).toHaveLength(13);
 
     const result = await runScan({
       rootDir: CANARY_DIR,
@@ -28,6 +28,9 @@ describe("BUILTIN_RULES full canary integration against examples/vulnerable-vibe
         "VD-APP-003",
         "VD-APP-004",
         "VD-APP-005",
+        "VD-APP-006",
+        "VD-APP-007",
+        "VD-APP-008",
         "VD-MCP-001",
         "VD-MCP-002",
         "VD-MCP-003",

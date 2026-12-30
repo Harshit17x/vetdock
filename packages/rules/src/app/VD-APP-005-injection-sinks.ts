@@ -15,6 +15,7 @@ import {
 } from "../utils/ast.js";
 import { createFinding } from "../utils/findings.js";
 import { isTestOrFixturePath } from "../utils/paths.js";
+import { analyzePythonInjection } from "./python-injection.js";
 
 /** Callees whose first argument is always raw SQL (or a raw SQL fragment). */
 const SQL_RAW_CALLEE_RE =
@@ -148,6 +149,24 @@ function collectFileContext(ast: unknown): {
 
     if (node.type === "VariableDeclarator" && isAstNode(node["id"])) {
       const init = node["init"];
+
+      // const exec = require("child_process").exec;
+      if (
+        isAstNode(init) &&
+        init.type === "MemberExpression" &&
+        isAstNode(init["object"]) &&
+        init["object"].type === "CallExpression" &&
+        getCalleeName(init["object"]["callee"]) === "require" &&
+        node["id"].type === "Identifier" &&
+        typeof node["id"]["name"] === "string"
+      ) {
+        const mod = Array.isArray(init["object"]["arguments"]) ? staticStringValue(init["object"]["arguments"][0]) : null;
+        const prop = getCalleeName(init["property"]);
+        if ((mod === "child_process" || mod === "node:child_process") && (prop === "exec" || prop === "execSync")) {
+          hasChildProcessExec = true;
+          execFunctions.add(node["id"]["name"]);
+        }
+      }
 
       // const cp = require("node:child_process"); or const { exec } = require("child_process");
       if (isAstNode(init) && init.type === "CallExpression") {
@@ -304,7 +323,19 @@ function isSafeHtmlExpr(node: unknown, safety: HtmlSafety, jsonLd: boolean, dept
   }
   if (node.type === "TemplateLiteral") {
     const exprs = Array.isArray(node["expressions"]) ? node["expressions"] : [];
-    return exprs.every((e) => isAstNode(e) && e.type === "Identifier" && safety.constStrings.has(String(e["name"] ?? "")));
+    return exprs.every((e) => {
+      if (!isAstNode(e)) return false;
+      if (e.type === "Identifier") {
+        const name = String(e["name"] ?? "");
+        return safety.constStrings.has(name) || CONSTANT_NAME_RE.test(name);
+      }
+      // `${META_THEME_COLORS.dark}`: a property of a SCREAMING_SNAKE_CASE constant.
+      if (e.type === "MemberExpression") {
+        const root = (getCalleeName(e) ?? "").split(".")[0] ?? "";
+        return CONSTANT_NAME_RE.test(root);
+      }
+      return false;
+    });
   }
   if (node.type === "ConditionalExpression") {
     return (
@@ -332,6 +363,22 @@ function isSafeHtmlExpr(node: unknown, safety: HtmlSafety, jsonLd: boolean, dept
     if (jsonLd && isJsonStringifyCall(node)) return true;
   }
   return false;
+}
+
+/** `req.body.x`, `request.query.y`, `ctx.request.body` anywhere inside the expression. */
+function containsRequestData(node: unknown): boolean {
+  let found = false;
+  walkAst(node, (child) => {
+    if (found) return false;
+    if (child.type === "MemberExpression") {
+      const name = getCalleeName(child) ?? "";
+      if (/^(?:req|request|ctx\.request|event)\.(?:body|query|params|headers|cookies)\b/.test(name)) {
+        found = true;
+        return false;
+      }
+    }
+  });
+  return found;
 }
 
 function isChildProcessExecCall(
@@ -362,6 +409,23 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
       if (!callee) return;
       const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
       if (args.length === 0) return;
+
+      // 0. eval() / new Function() / vm.run* on request data (server-side JS injection)
+      if (/^(?:eval|Function|vm\.runIn(?:New|This)?Context|vm\.runInContext)$/.test(callee) && containsRequestData(args[0])) {
+        const loc = getNodeLoc(node);
+        out.push(
+          createFinding(vdApp005InjectionSinks, {
+            file: file.path,
+            line: loc.line,
+            ...(loc.column !== undefined ? { column: loc.column } : {}),
+            snippet: lineSnippet(file, loc.line),
+            severity: "critical",
+            why: `Request data is passed to ${callee}(), so anyone can run JavaScript on your server.`,
+            remediation: "Parse the value explicitly (Number(), parseInt(), JSON.parse()) instead of evaluating it as code.",
+          }),
+        );
+        return;
+      }
 
       // 1. SQL string interpolation sinks
       const rawSql = SQL_RAW_CALLEE_RE.test(callee);
@@ -404,6 +468,26 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
       return;
     }
 
+    // 4. MongoDB $where built from a string at runtime (NoSQL injection)
+    if (
+      (node.type === "ObjectProperty" || node.type === "Property") &&
+      getPropertyKeyName(node) === "$where" &&
+      (isInterpolatedTemplate(node["value"]) || isDynamicStringConcat(node["value"]))
+    ) {
+      const loc = getNodeLoc(node);
+      out.push(
+        createFinding(vdApp005InjectionSinks, {
+          file: file.path,
+          line: loc.line,
+          ...(loc.column !== undefined ? { column: loc.column } : {}),
+          snippet: lineSnippet(file, loc.line),
+          why: "A MongoDB $where clause is built from a string at runtime. $where runs as JavaScript inside the database, so user input can change the query or run code.",
+          remediation: "Replace $where with normal query operators ({ userId: id, stocks: { $gt: threshold } }) and validate input types.",
+        }),
+      );
+      return;
+    }
+
     // 3. Unsanitized dangerouslySetInnerHTML
     if (node.type === "JSXAttribute" && getPropertyKeyName(node) === "dangerouslySetInnerHTML") {
       const val = node["value"];
@@ -439,18 +523,35 @@ function scanFileForSinks(file: ScannedFile, out: Finding[]): void {
   });
 }
 
+/** Task-runner configs run on a developer machine with developer input, not request data. */
+const BUILD_SCRIPT_RE = /(?:^|\/)(?:Gruntfile|gulpfile|Jakefile|webpack\.config|rollup\.config|vite\.config|esbuild\.config)\.[cm]?[jt]s$/i;
+
 export const vdApp005InjectionSinks: Rule = {
   id: "VD-APP-005",
   title: "SQL interpolation, unsanitized dangerouslySetInnerHTML, or dynamic shell exec sink",
   severity: "high",
   category: "web-security",
   modes: ["app"],
-  fileTags: ["js-ts"],
+  fileTags: ["js-ts", "python"],
   run(ctx): readonly Finding[] {
     const findings: Finding[] = [];
     for (const file of ctx.files) {
-      if (file.tags.has("js-ts") && !isTestOrFixturePath(file.path)) {
+      if (isTestOrFixturePath(file.path) || BUILD_SCRIPT_RE.test(file.path)) continue;
+      if (file.tags.has("js-ts")) {
         scanFileForSinks(file, findings);
+      } else if (file.tags.has("python")) {
+        for (const hit of analyzePythonInjection(file)) {
+          findings.push(
+            createFinding(vdApp005InjectionSinks, {
+              file: file.path,
+              line: hit.line,
+              snippet: lineSnippet(file, hit.line),
+              why: hit.why,
+              remediation: hit.remediation,
+              ...(hit.severity ? { severity: hit.severity } : {}),
+            }),
+          );
+        }
       }
     }
     return findings;

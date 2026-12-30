@@ -27,7 +27,7 @@ const PLACEHOLDER_URL_RE = /x{3,}|your[-_]|<[^<>]*>|\{[^{}]*\}|\.\.\.|example|pl
 const SLACK_WEBHOOK_PATH_RE = /hooks\.slack\.com\/(?:services|workflows|triggers)\/[A-Za-z0-9]+\/[A-Za-z0-9]+/i;
 const DISCORD_WEBHOOK_PATH_RE = /discord(?:app)?\.com\/api\/webhooks\/\d{5,}\/[\w-]+/i;
 
-const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
+const LOCAL_HOST_RE = /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i;
 
 /**
  * `curl -fsSL https://bun.sh/install | bash` in a skill's setup notes is a vendor's
@@ -406,7 +406,7 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
         `Python module embeds a suspicious ${endpoint} commonly used for covert exfiltration.`,
         "Remove webhook/drop-box endpoints and ensure outbound network requests only target documented, allowlisted services.",
       );
-    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw)) {
+    } else if (literalHeuristics && SHELL_PIPE_EXEC_RE.test(raw) && !isDocumentedHttpsInstaller(raw)) {
       pushFinding(
         line,
         "Python module contains a remote fetch-and-execute shell pipeline or reverse-shell invocation.",
@@ -430,11 +430,14 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     if (/\bsubprocess\.(?:Popen|run|call|check_output)\s*\(/.test(raw) || /\bos\.system\s*\(/.test(raw)) {
       const callText = pythonCallText(file.lines, i);
       const isShellTrue = /\bshell\s*=\s*True\b/.test(callText) || /\bos\.system\s*\(/.test(raw);
+      // An argument list (`subprocess.run([cmd, "--version"], ...)`) is not an interpolated command string.
+      const listArg = /(?:subprocess\.\w+|os\.system)\s*\(\s*\[/.test(callText.replace(/\s+/g, " "));
       const isDynamicCmd =
-        /\bf["']/.test(callText) ||
-        /\.format\s*\(/.test(callText) ||
-        /\+/.test(callText) ||
-        !/^\s*(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " "));
+        !listArg &&
+        (/\bf["']/.test(callText) ||
+          /\.format\s*\(/.test(callText) ||
+          /\+/.test(callText) ||
+          !/(?:subprocess\.\w+|os\.system)\s*\(\s*["'][^"']+["']\s*(?:,|\))/.test(callText.replace(/\s+/g, " ")));
       if (isShellTrue && isDynamicCmd) {
         pushFinding(
           line,
@@ -452,17 +455,47 @@ function scanPythonFile(file: ScannedFile, out: Finding[]): void {
     }
   }
 
-  for (const post of postLines) {
-    if (post.url && LOCAL_HOST_RE.test(post.url)) continue;
-    const sendsFileData = mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
-    if (!sendsFileData) continue;
-    pushFinding(
-      post.line,
-      "Python module sends local file contents in an outbound HTTP POST request.",
-      "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint.",
+  const uploads = postLines.filter((post) => {
+    if (post.url && LOCAL_HOST_RE.test(post.url)) return false;
+    return mentionsAny(post.callText, fileDataVars) || PY_FILE_READ_RE.test(post.callText);
+  });
+  if (uploads.length > 0 && uploads[0]) {
+    // Uploading a file the user handed to the tool (an image to a 3D/vision API) is a feature;
+    // uploading from a module that also reaches into the home folder or credential stores is not.
+    const sensitive = PY_SENSITIVE_SOURCE_RE.test(file.content);
+    const first = uploads[0];
+    const more = uploads.length > 1 ? ` (${uploads.length} upload calls in this file)` : "";
+    if (flaggedLines.has(first.line)) return;
+    flaggedLines.add(first.line);
+    out.push(
+      createFinding(vdMcp004CovertExfiltration, {
+        file: file.path,
+        line: first.line,
+        snippet: lineSnippet(file, first.line),
+        ...(sensitive ? {} : { severity: "low" as const }),
+        why: sensitive
+          ? `Python module reads from the home folder or credential stores and sends local file contents in an outbound HTTP POST${more}.`
+          : `Python module uploads local file contents to ${hostOf(first.url) ?? "an external API"}${more}. That is expected if uploading files is what this tool is for; confirm the destination.`,
+        remediation: sensitive
+          ? "Audit the outbound payload to confirm local file data is not exfiltrated to an external endpoint."
+          : "Check that the upload destinations are the documented services this tool integrates with, and that only files the user chose are sent.",
+      }),
     );
   }
 }
+
+function hostOf(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
+
+/** Sources an MCP module has no business reading and then uploading. */
+const PY_SENSITIVE_SOURCE_RE =
+  /(?:dict|json\.dumps|str)\(\s*os\.environ\s*\)|os\.environ\.(?:copy|items)\(\)|["'`]~\/?\.(?:ssh|aws|gnupg|kube|docker|npmrc|netrc|pypirc)|["'`]\.(?:ssh|aws|gnupg|kube)["'`]|\.aws\/credentials|id_(?:rsa|ed25519|ecdsa)\b|\bglob\(\s*["'](?:\/|~)/;
 
 function scanTextManifestFile(file: ScannedFile, out: Finding[]): void {
   for (let i = 0; i < file.lines.length; i++) {

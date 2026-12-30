@@ -39,6 +39,7 @@ export const RULE_CATEGORIES = [
   "mcp-supply-chain",
   "prompt-injection",
   "context-rot",
+  "supply-chain",
 ] as const;
 export type RuleCategory = (typeof RULE_CATEGORIES)[number];
 

@@ -1,0 +1,54 @@
+{
+  "stripe-samples/checkout-single-subscription": {
+    "VD-APP-003|server/nextjs/app/api/customer-portal/route.ts|4": { "verdict": "tp", "note": "creates a billing-portal session for any customer id in the body, no auth" },
+    "VD-APP-003|server/node/server.js|98": { "verdict": "tp", "note": "same customer-portal pattern" },
+    "VD-APP-003|server/python/server.py|82": { "verdict": "tp", "note": "same customer-portal pattern" }
+  },
+  "firebase/friendlyeats-web": {
+    "VD-APP-007|nextjs-end/storage.rules|9": { "verdict": "tp", "note": "allow read on the whole bucket; intended for a demo, flagged medium" },
+    "VD-APP-007|nextjs-start/storage.rules|9": { "verdict": "tp", "note": "same rules file in the starter copy" }
+  },
+  "miguelgrinberg/microblog": {
+    "VD-MCP-004|app/cli.py|20": { "verdict": "tp", "note": "os.system with + lang concatenation; a CLI arg, low real impact" }
+  },
+  "modelcontextprotocol/servers": {
+    "VD-MCP-001|src/filesystem/__tests__/delete-tools.test.ts|423": { "verdict": "fp", "note": "deliberate bidi test case; now medium, not a blocker" },
+    "VD-MCP-005|src/filesystem/server.ts|502": { "verdict": "tp", "note": "18 tools is a real context cost" }
+  },
+  "modelcontextprotocol/python-sdk": {
+    "VD-MCP-005|examples/servers/everything-server/mcp_everything_server/server.py|112": { "verdict": "tp", "note": "29-tool test server, count is correct" }
+  },
+  "jlowin/fastmcp": {
+    "VD-MCP-005|conformance/agents/python/agent.py|77": { "verdict": "tp", "note": "18-tool conformance server, count is correct" },
+    "VD-MCP-005|conformance/agents/typescript/agent.ts|41": { "verdict": "tp", "note": "19-tool conformance server, count is correct" }
+  },
+  "ahujasid/blender-mcp": {
+    "VD-MCP-005|src/blender_mcp/server.py|617": { "verdict": "tp", "note": "18 tools, ~6.5K tokens of schema per turn" },
+    "VD-MCP-004|addon.py|3962": { "verdict": "tp", "note": "uploads local files to a 3D API; expected for the feature, reported low" },
+    "VD-MCP-004|src/blender_mcp/bundled/addon.py|3962": { "verdict": "tp", "note": "bundled copy of the same add-on" }
+  },
+  "OWASP/NodeGoat": {
+    "VD-APP-005|app/routes/contributions.js|32": { "verdict": "tp", "note": "eval(req.body.preTax)" },
+    "VD-APP-005|app/routes/contributions.js|33": { "verdict": "tp", "note": "eval(req.body.afterTax)" },
+    "VD-APP-005|app/routes/contributions.js|34": { "verdict": "tp", "note": "eval(req.body.roth)" },
+    "VD-APP-005|app/data/allocations-dao.js|78": { "verdict": "tp", "note": "$where built from the threshold query parameter" }
+  },
+  "appsecco/dvna": {
+    "VD-APP-005|core/appHandler.js|11": { "verdict": "tp", "note": "SQL built from req.body.login" },
+    "VD-APP-005|core/appHandler.js|39": { "verdict": "tp", "note": "exec('ping -c 2 ' + req.body.address)" }
+  },
+  "we45/Vulnerable-Flask-App": {
+    "VD-APP-005|app/app.py|114": { "verdict": "tp", "note": "request.url formatted into render_template_string (SSTI)" },
+    "VD-APP-005|app/app.py|281": { "verdict": "tp", "note": "second SSTI sink" },
+    "VD-APP-005|app/app.py|265": { "verdict": "tp", "note": "SQL built with % from the JSON body" },
+    "VD-APP-005|app/app.py|329": { "verdict": "tp", "note": "yaml.load on an uploaded file" }
+  },
+  "fportantier/vulpy": {
+    "VD-APP-005|bad/db.py|19": { "verdict": "tp", "note": "SQL built with %" },
+    "VD-APP-005|bad/db_init.py|20": { "verdict": "tp", "note": "SQL built with %; seed data, low impact" },
+    "VD-APP-005|bad/libuser.py|12": { "verdict": "tp", "note": "login query built with %" },
+    "VD-APP-005|bad/libuser.py|25": { "verdict": "tp", "note": "SQL built with %" },
+    "VD-APP-005|bad/libuser.py|53": { "verdict": "tp", "note": "SQL built with %" },
+    "VD-APP-005|good/libuser.py|61": { "verdict": "tp", "note": "the 'good' version still formats the username into INSERT" }
+  }
+}

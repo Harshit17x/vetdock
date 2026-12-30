@@ -10,6 +10,7 @@ import {
   type ScanResult,
   type ScannerConfig,
   type Severity,
+  SEVERITY_RANK,
   VERSION,
 } from "@vetdock/core";
 import { analyzeContextRot } from "@vetdock/rules";
@@ -22,6 +23,7 @@ import {
   parseScanMode,
   selectRules,
 } from "../config.js";
+import { verifyDependencies } from "../deps/verify.js";
 import { formatFixPrompt } from "../reporters/fix-prompt.js";
 import { formatJsonReport } from "../reporters/json.js";
 import { formatMarkdownReport } from "../reporters/markdown.js";
@@ -35,6 +37,8 @@ export interface ScanCommandOptions {
   readonly sarif?: string;
   readonly markdown?: boolean;
   readonly quiet?: boolean;
+  readonly verbose?: boolean;
+  readonly verifyDeps?: boolean;
   readonly staged?: boolean;
   readonly failOn?: string;
   readonly rule?: string | string[];
@@ -147,7 +151,7 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
     throw new CliUsageError(error instanceof Error ? error.message : String(error));
   }
 
-  const result = await runConfiguredScan(
+  let result = await runConfiguredScan(
     rootDir,
     displayTarget,
     mode,
@@ -155,6 +159,21 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
     validatedConfig,
     Boolean(options.staged),
   );
+
+  if (options.verifyDeps && mode !== "mcp") {
+    const walked = await walkWorkspace(rootDir, validatedConfig);
+    const online = (await verifyDependencies(walked.files)).filter(
+      (f) => !validatedConfig.ignoreRules.includes(f.ruleId),
+    );
+    if (online.length > 0) {
+      const findings = [...result.findings, ...online].sort(
+        (a, b) =>
+          SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.file.localeCompare(b.file) || a.line - b.line,
+      );
+      const score = calculateScore(findings, validatedConfig.failOn);
+      result = { ...result, findings, score: score.score, grade: score.grade, passed: score.passed };
+    }
+  }
 
   if (options.sarif !== undefined) {
     if (typeof options.sarif !== "string" || options.sarif.trim().length === 0) {
@@ -181,6 +200,7 @@ export async function executeScanCommand(input: ExecuteScanInput): Promise<numbe
       formatTerminalReport(result, {
         color: options.color,
         quiet: options.quiet,
+        verbose: options.verbose,
         command: defaultMode === "mcp" ? "inspect" : "scan",
       }),
     );

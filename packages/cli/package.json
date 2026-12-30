@@ -1,6 +1,6 @@
 {
   "name": "vetdock",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "100% local, zero-login security & MCP supply-chain gate: deterministic checks for leaked secrets, Supabase RLS, unauthenticated routes, CORS, injection sinks, and poisoned MCP servers.",
   "license": "Apache-2.0",
   "author": "Harshit Bisht",

@@ -10,7 +10,7 @@ import {
 } from "../src/index.js";
 
 const SAMPLE_RESULT: ScanResult = {
-  version: "0.1.0",
+  version: "0.2.0",
   target: "examples/sample",
   mode: "all",
   durationMs: 42,
